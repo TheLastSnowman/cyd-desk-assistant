@@ -1,0 +1,11 @@
+firmware/.pio/
+firmware/include/secrets.h
+pc/desk_config.json
+pc/desk_listener.log
+__pycache__/
+pc/pet_state.json
+pc/pet_state.tmp
+case/
+pc/radar_cache/
+pc/*.bak
+.claude/

@@ -1,0 +1,438 @@
+"""Tests for desk_listener.py. Plain functions; run with  python test_desk_listener.py"""
+
+import json
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import desk_listener as dl
+
+TOKEN = "test-token-123456"
+
+
+def cfg(**over):
+    c = {"port": 8765, "token": TOKEN, "buttons": [
+        {"id": "vr", "label": "VR", "status": {"service": "X"}, "on": ["a"], "off": ["b"], "settle_seconds": 10},
+        {"id": "ping", "label": "Ping", "run": ["c"]},
+    ]}
+    c.update(over)
+    return c
+
+
+def load(c):
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "c.json"
+        p.write_text(c if isinstance(c, str) else json.dumps(c))
+        return dl.load_config(p)
+
+
+def expect_error(c, fragment):
+    try:
+        load(c)
+    except dl.ConfigError as e:
+        assert fragment in str(e), (fragment, str(e))
+        return
+    raise AssertionError(f"expected ConfigError containing {fragment!r}")
+
+
+def test_config_valid_and_example_parses():
+    assert len(load(cfg())["buttons"]) == 2
+    example = json.loads((dl.HERE / "desk_config.example.json").read_text())
+    example["token"] = TOKEN
+    assert [b["id"] for b in load(example)["buttons"]] == ["spotify", "playpause", "lock"]
+    # the author's own buttons, kept as an example, are a valid config too
+    mine = json.loads((dl.HERE / "examples" / "vr-and-langchat.json").read_text())
+    mine["token"] = TOKEN
+    assert [b["id"] for b in load(mine)["buttons"]] == ["vr", "vr_vd", "langchat"]
+
+
+def test_config_errors():
+    expect_error("{nope", "not valid JSON")
+    expect_error("[]", "JSON object")
+    expect_error(cfg(token="short"), "token")
+    expect_error(cfg(token="change-me-to-a-long-random-string"), "token")
+    expect_error(cfg(port="80"), "port")
+    expect_error(cfg(buttons={}), "list")
+    expect_error(cfg(buttons=[{"id": "has space", "label": "x", "run": ["a"]}]), "id must")
+    expect_error(cfg(buttons=[{"id": "a", "label": "x", "run": ["a"]}, {"id": "a", "label": "y", "run": ["b"]}]), "duplicate")
+    expect_error(cfg(buttons=[{"id": "a", "run": ["a"]}]), "label")
+    expect_error(cfg(buttons=[{"id": "a", "label": "x", "run": "notalist"}]), "run")
+    expect_error(cfg(buttons=[{"id": "a", "label": "x", "run": []}]), "run")
+    expect_error(cfg(buttons=[{"id": "a", "label": "x", "on": ["a"], "status": {"service": "s"}}]), "off")
+    expect_error(cfg(buttons=[{"id": "a", "label": "x", "on": ["a"], "off": ["b"], "status": {}}]), "status")
+
+
+def test_expand():
+    assert dl.expand("{projects}/vr-vram/x.ps1") == f"{dl.PROJECTS}/vr-vram/x.ps1"
+    assert dl.expand("{here}") == str(dl.HERE)
+
+
+class Fake:
+    def __init__(self, state=False):
+        self.state, self.t, self.runs = state, 1000.0, []
+
+    def checker(self, status):
+        return self.state
+
+    def launcher(self, argv):
+        self.runs.append(argv)
+
+    def clock(self):
+        return self.t
+
+    def desk(self):
+        return dl.Desk(load(cfg()), self.checker, self.launcher, self.clock)
+
+
+def states(desk):
+    return {b["id"]: b["state"] for b in desk.buttons()}
+
+
+def test_toggle_runs_on_then_busy_until_status_changes():
+    f = Fake(state=False)
+    d = f.desk()
+    assert states(d) == {"vr": "off", "ping": "action"}
+    code, body = d.press("vr")
+    assert code == 200 and f.runs == [["a"]] and body["message"] == "Turning on VR"
+    f.t += 3
+    assert states(d)["vr"] == "busy"
+    assert d.press("vr")[0] == 409            # no double press while working
+    f.state = True
+    f.t += 3
+    assert states(d)["vr"] == "on"            # status changed -> busy ends early
+    code, body = d.press("vr")
+    assert f.runs[-1] == ["b"] and body["message"] == "Turning off VR"
+
+
+def test_busy_ends_after_settle_even_if_nothing_changes():
+    f = Fake(state=False)
+    d = f.desk()
+    d.press("vr")
+    f.t += 9
+    assert states(d)["vr"] == "busy"
+    f.t += 2
+    assert states(d)["vr"] == "off"
+
+
+def test_unknown_status_refuses_press():
+    f = Fake(state=None)
+    d = f.desk()
+    assert states(d)["vr"] == "unknown"
+    code, body = d.press("vr")
+    assert code == 409 and f.runs == []
+
+
+def test_action_and_missing_and_launch_failure():
+    f = Fake()
+    d = f.desk()
+    assert d.press("ping")[0] == 200 and f.runs == [["c"]]
+    assert d.press("nope")[0] == 404
+
+    def boom(argv):
+        raise FileNotFoundError(2, "No such file")
+    d2 = dl.Desk(load(cfg()), f.checker, boom, f.clock)
+    code, body = d2.press("ping")
+    assert code == 500 and "No such file" in body["message"]
+    assert states(d2)["ping"] == "action"     # a failed launch doesn't leave it busy
+
+
+def test_buttons_without_waiting_use_last_reading():
+    f = Fake(state=False)
+    d = f.desk()
+    gate = dl.threading.Event()
+    calls = []
+    d.checker = lambda s: calls.append(1) or (gate.wait(5) and False)
+    first = {b["id"]: b["state"] for b in d.buttons(wait=False)}
+    assert set(first.values()) <= {"unknown", "action"}       # nothing read yet; didn't wait
+    d.buttons(wait=False)                                      # one background check at a time
+    gate.set()
+    for _ in range(100):
+        if not d.refreshing:
+            break
+        dl.time.sleep(0.01)
+    assert len(calls) == 1
+    assert "off" in {b["state"] for b in d.buttons(wait=False)}   # now from that reading
+
+
+def test_busy_endpoint_sets_and_expires():
+    t = {"now": 100.0}
+    b = dl.Busy(clock=lambda: t["now"])
+    assert b.poll() is None
+    assert b.set("seconds=60&note=Rendering%20video") == (True, 60)
+    assert b.poll() == "Rendering video"
+    t["now"] += 61
+    assert b.poll() is None
+    assert b.set("") == (True, dl.BUSY_DEFAULT_SECONDS) and b.poll() == dl.BUSY_NOTE
+    assert b.set("seconds=0")[0] and b.poll() is None              # 0 stops at once
+    assert b.set("seconds=x")[0] is False and b.set("seconds=99999")[0] is False
+    b.set("note=" + "%E2%9C%93ok%0A" + "y" * 60)                    # non-ASCII and newline dropped, capped
+    assert b.poll() == "ok" + "y" * 38
+
+
+def test_status_cache():
+    f = Fake(state=False)
+    d = f.desk()
+    calls = []
+    d.checker = lambda s: calls.append(1) or False
+    d.buttons(); d.buttons()
+    assert len(calls) == 1
+    f.t += 3
+    d.buttons()
+    assert len(calls) == 2
+
+
+def test_http_auth_and_routes():
+    f = Fake(state=True)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def call(path, method="GET", token=TOKEN):
+        req = urllib.request.Request(base + path, method=method, data=b"" if method == "POST" else None,
+                                     headers={"X-Token": token} if token else {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    try:
+        assert call("/health", token=None) == (200, {"ok": True})
+        assert call("/api/buttons", token=None)[0] == 401
+        assert call("/api/buttons", token="wrong")[0] == 401
+        code, body = call("/api/buttons")
+        assert code == 200 and body["buttons"][0] == {"id": "vr", "label": "VR", "state": "on", "confirm": False}
+        assert call("/api/press/ping", "POST", token="wrong")[0] == 401 and f.runs == []
+        assert call("/api/press/ping", "POST")[0] == 200 and f.runs == [["c"]]
+        assert call("/api/press/../etc", "POST")[0] == 404
+        assert call("/api/press/ping")[0] == 404  # GET isn't a press
+    finally:
+        server.shutdown()
+
+
+def test_pet_config_validation():
+    assert load(cfg())["pet"] == {}
+    assert load(cfg(pet=False))["pet"] is False
+    assert load(cfg(pet={"name": "Sparky", "night": [23, 6]}))["pet"]["name"] == "Sparky"
+    for bad in [True, "Volt", {"name": 5}, {"night": [22]}, {"night": [22, 25]}, {"night": "22-7"}]:
+        expect_error(cfg(pet=bad), '"pet"')
+
+
+def test_pet_routes():
+    import pet as pet_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    dl.usage_peak = lambda: 85          # don't read this PC's real usage files
+    with tempfile.TemporaryDirectory() as d:
+        pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                          localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def call(path, method="GET", token=TOKEN):
+            req = urllib.request.Request(base + path, method=method, data=b"" if method == "POST" else None,
+                                         headers={"X-Token": token})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        try:
+            assert call("/api/pet", token="wrong")[0] == 401
+            assert call("/api/pet/charge", "POST", token="wrong")[0] == 401
+            code, body = call("/api/pet")
+            assert code == 200 and body["mood"] == "nervous" and body["note"] == "Claude usage at 85%"
+            code, body = call("/api/pet/pet", "POST")
+            assert code == 200 and body["mood"] == "happy" and body["message"] == "Volt beeps happily"
+            code, body = call("/api/pet/play?score=4", "POST")
+            assert code == 200 and body["message"] == "Caught 4 sparks! Fun +26"
+            assert call("/api/pet/pet?score=4", "POST")[0] == 404      # only play takes a score
+            assert call("/api/pet/play?score=-1", "POST")[0] == 404
+            assert call("/api/pet/play?score=1234", "POST")[0] == 404
+            assert call("/api/pet/feed", "POST")[0] == 404
+            code, body = call("/api/pet/wear/head/crown", "POST")
+            assert code == 200 and body["message"] == "Crown unlocks at 200 XP" and body["wear"]["head"] is None
+            assert call("/api/pet/wear/head/nothere", "POST")[0] == 404
+            assert call("/api/pet/wear/hat/crown", "POST")[0] == 404
+            assert call("/api/pet/wear/head/crown", "POST", token="wrong")[0] == 401
+            assert "items" in call("/api/pet")[1]
+            real_lc = dl.LANGCHAT
+            dl.LANGCHAT = type("Busy", (), {"poll": lambda self: "LangChat is using git"})()
+            try:
+                code, body = call("/api/pet")
+                assert body["mood"] == "working" and body["note"] == "LangChat is using git"
+            finally:
+                dl.LANGCHAT = real_lc
+            assert call("/api/pet/charge")[0] == 404     # GET isn't an action
+        finally:
+            server.shutdown()
+            dl.usage_peak = real_peak
+    assert dl.pet_view(f.desk(), None)["ok"] is False
+
+
+def test_discovery_reply():
+    import hashlib
+    import hmac as _hmac
+    nonce = "0123456789abcdef"
+    want = _hmac.new(TOKEN.encode(), f"DESKA1|{nonce}|8765".encode(), hashlib.sha256).hexdigest()
+    assert dl.discovery_reply(TOKEN, 8765, f"DESKQ1 {nonce}".encode()) == f"DESKA1 8765 {want}".encode()
+    assert dl.discovery_reply(TOKEN, 8765, f"DESKQ1 {nonce}\n".encode()) is not None
+    # Known-answer value, also used to check the firmware's HMAC by hand.
+    assert want == "aae698e3597e05d7f67749329a70b87b62e58c8cf58cb82c7f762d53291b39ae"
+    for bad in [b"", b"DESKQ1", b"DESKQ1 short", b"DESKQ1 0123456789ABCDEF", b"DESKQ2 0123456789abcdef",
+                b"DESKQ1 0123456789abcdef extra", b"\xff\xfe", b"DESKQ1 " + b"a" * 65]:
+        assert dl.discovery_reply(TOKEN, 8765, bad) is None, bad
+
+
+def test_discovery_udp_roundtrip():
+    import socket
+    ready = threading.Event()
+    holder = {}
+
+    def on_ready(sock):
+        holder["sock"] = sock
+        ready.set()
+
+    threading.Thread(target=dl.serve_discovery, args=(TOKEN, 8765, 0, on_ready), daemon=True).start()
+    assert ready.wait(5)
+    port = holder["sock"].getsockname()[1]
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c.settimeout(3)
+    try:
+        c.sendto(b"garbage", ("127.0.0.1", port))          # ignored, no reply
+        c.sendto(b"DESKQ1 00112233445566778899aabbccddeeff", ("127.0.0.1", port))
+        data, _ = c.recvfrom(256)
+        assert data.startswith(b"DESKA1 8765 ") and len(data.split()[2]) == 64
+    finally:
+        c.close()
+        holder["sock"].close()
+
+
+def _write(d, name, obj, mtime=None):
+    import os
+    p = Path(d) / name
+    p.write_text(obj if isinstance(obj, str) else json.dumps(obj))
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    return str(p)
+
+
+NOW = 1_800_000_000.0
+PAYLOAD = {"rate_limits": {"five_hour": {"used_percentage": 41.6, "resets_at": NOW + 3600},
+                           "seven_day": {"used_percentage": 12, "resets_at": "2027-01-22T08:00:00Z"}}}
+HISTORY = {"version": 2, "samples": [{"t": (NOW - 7200) * 1000, "org": "x", "u": {"fh": 5, "sd": 9}},
+                                     {"t": (NOW - 600) * 1000, "org": "x", "u": {"fh": 7, "sd": 10}},
+                                     {"t": "bad"}, "junk"]}
+
+
+def _ls_value(rec, utf16=True):
+    text = json.dumps(rec)
+    return (b"\x00" + text.encode("utf-16-le")) if utf16 else (b"\x01" + text.encode())
+
+
+def _desktop_dir(d, history=None):
+    dd = Path(d) / "desktop"
+    (dd / "Local Storage" / "leveldb").mkdir(parents=True, exist_ok=True)
+    if history is not None:
+        (dd / "plan-usage-history.json").write_text(json.dumps(history))
+    return str(dd)
+
+
+def test_usage_statusline_payload():
+    with tempfile.TemporaryDirectory() as d:
+        p = _write(d, "payload.json", PAYLOAD, mtime=NOW - 30)
+        u = dl.read_usage(NOW, p, [])
+        assert u["ok"]
+        assert u["session"] == {"pct": 42, "resets_in": 3600, "age": 30, "stale": False, "source": "Claude Code"}
+        assert u["week"]["pct"] == 12 and u["week"]["resets_in"] == int(dl._epoch("2027-01-22T08:00:00Z") - NOW)
+
+
+def test_usage_desktop_history_and_freshest_wins_per_dial():
+    with tempfile.TemporaryDirectory() as d:
+        dd = _desktop_dir(d, HISTORY)
+        missing = str(Path(d) / "missing.json")
+        u = dl.read_usage(NOW, missing, [dd])
+        assert u["session"]["source"] == "Claude Desktop" and u["session"]["age"] == 600  # newest sample
+        assert u["session"]["pct"] == 7 and u["session"]["resets_in"] is None and u["week"]["pct"] == 10
+        p = _write(d, "payload.json", PAYLOAD, mtime=NOW - 3600)   # older than the desktop sample
+        assert dl.read_usage(NOW, p, [dd])["week"]["source"] == "Claude Desktop"
+        p = _write(d, "payload.json", PAYLOAD, mtime=NOW - 60)     # fresher
+        u = dl.read_usage(NOW, p, [dd])
+        assert u["session"]["source"] == u["week"]["source"] == "Claude Code"
+        # each dial chooses on its own: payload with only a weekly window
+        p = _write(d, "payload.json", {"rate_limits": {"seven_day": {"used_percentage": 50}}}, mtime=NOW - 60)
+        u = dl.read_usage(NOW, p, [dd])
+        assert u["session"]["source"] == "Claude Desktop" and u["week"] == {
+            "pct": 50, "resets_in": None, "age": 60, "stale": False, "source": "Claude Code"}
+
+
+def test_usage_local_storage_record():
+    good = {"utilization": 0.06, "resetsAt": NOW + 900, "observedAt": NOW - 20}
+    older = {"utilization": 0.5, "resetsAt": NOW + 900, "observedAt": NOW - 500}
+    r = dl.reading_from_local_storage({b"k1": _ls_value(older), b"k2": _ls_value(good, utf16=False)})
+    assert r["pct"] == 6.0 and r["at"] == NOW - 20 and r["resets_at"] == NOW + 900  # fraction -> percent
+    for bad in [{"utilization": True, "observedAt": NOW}, {"utilization": 0.1, "observedAt": 5},
+                {"utilization": "0.1", "observedAt": NOW}, {"utilization": 0.1}, [1, 2]]:
+        assert dl.reading_from_local_storage({b"k": _ls_value(bad)}) is None, bad
+    assert dl.reading_from_local_storage({b"k": b"", b"j": b"\x01{not json"}) is None
+    # a record whose window has already reset reads as an empty new window
+    with tempfile.TemporaryDirectory() as d:
+        p = _write(d, "payload.json", {"rate_limits": {"five_hour": {"used_percentage": 80, "resets_at": NOW - 50}}}, mtime=NOW)
+        s = dl.read_usage(NOW, p, [])["session"]
+        assert s["pct"] == 0 and s["resets_in"] is None
+
+
+def test_usage_stale_missing_and_malformed():
+    with tempfile.TemporaryDirectory() as d:
+        p = _write(d, "payload.json", PAYLOAD, mtime=NOW - 4000)
+        assert dl.read_usage(NOW, p, [])["session"]["stale"] is True
+        assert dl.read_usage(NOW, str(Path(d) / "none.json"), [])["ok"] is False
+        assert dl.read_usage(NOW, str(Path(d) / "none.json"), [str(Path(d) / "no-such-dir")])["ok"] is False
+        for bad in ["{not json", "[]", {"rate_limits": None}, {"rate_limits": {"five_hour": {"used_percentage": "x"}}},
+                    {"rate_limits": {"five_hour": {"used_percentage": -5}}},
+                    {"rate_limits": {"five_hour": {"used_percentage": True}}}]:
+            p = _write(d, "payload.json", bad, mtime=NOW)
+            assert dl.read_usage(NOW, p, [])["ok"] is False, bad
+
+
+def test_epoch_formats():
+    assert dl._epoch(NOW) == NOW and dl._epoch(NOW * 1000) == NOW
+    assert dl._epoch("2027-01-22T08:00:00+00:00") == dl._epoch("2027-01-22T08:00:00Z")
+    assert dl._epoch("garbage") is None and dl._epoch(True) is None and dl._epoch(None) is None
+
+
+def test_log_finished_records_exit_code_and_output():
+    import logging
+    import subprocess
+    import sys
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    old_level = dl.log.level
+    dl.log.addHandler(handler)
+    dl.log.setLevel(logging.INFO)
+    try:
+        for code in (0, 3):
+            proc = subprocess.Popen([sys.executable, "-c", f"print('said {code}'); raise SystemExit({code})"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            dl.log_finished(proc, f"cmd{code}")
+    finally:
+        dl.log.removeHandler(handler)
+        dl.log.setLevel(old_level)
+    ok, bad = records
+    assert ok.levelno == logging.INFO and "exit 0: cmd0" in ok.getMessage() and "said 0" in ok.getMessage()
+    assert bad.levelno == logging.WARNING and "exit 3: cmd3" in bad.getMessage() and "said 3" in bad.getMessage()
+
+
+if __name__ == "__main__":
+    tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
+    for name, fn in tests:
+        fn()
+        print("ok  ", name)
+    print(f"{len(tests)} passed")

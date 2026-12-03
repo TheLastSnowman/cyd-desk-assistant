@@ -1,0 +1,55 @@
+{
+  "port": 8765,
+  "token": "change-me-to-a-long-random-string",
+  "pet": {
+    "name": "Volt",
+    "night": [
+      22,
+      7
+    ],
+    "games": {
+      "processes": {
+        "MyGame.exe": "My Game"
+      }
+    }
+  },
+  "buttons": [
+    {
+      "id": "spotify",
+      "label": "Spotify",
+      "status": {
+        "process": "Spotify\\.exe"
+      },
+      "on": [
+        "explorer.exe",
+        "spotify:"
+      ],
+      "off": [
+        "taskkill",
+        "/im",
+        "Spotify.exe",
+        "/f"
+      ],
+      "settle_seconds": 10
+    },
+    {
+      "id": "playpause",
+      "label": "Play / Pause",
+      "run": [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "(New-Object -ComObject WScript.Shell).SendKeys([char]179)"
+      ]
+    },
+    {
+      "id": "lock",
+      "label": "Lock PC",
+      "confirm": true,
+      "run": [
+        "rundll32.exe",
+        "user32.dll,LockWorkStation"
+      ]
+    }
+  ]
+}

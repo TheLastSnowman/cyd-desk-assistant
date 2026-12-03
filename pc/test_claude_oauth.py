@@ -1,0 +1,165 @@
+"""Tests for claude_oauth.py and the listener's AccountPoller. No network: the HTTP
+calls are replaced with fakes. Run with  python test_claude_oauth.py"""
+
+import json
+import tempfile
+import urllib.error
+from pathlib import Path
+
+import claude_oauth as co
+import desk_listener as dl
+
+NOW = 1_800_000_000.0
+
+
+def creds(expires_at_s, access="old-access", refresh="old-refresh"):
+    return {"mcpOAuth": {"keep": 1},
+            "claudeAiOauth": {"accessToken": access, "refreshToken": refresh,
+                              "expiresAt": int(expires_at_s * 1000), "scopes": ["a"],
+                              "subscriptionType": "pro"}}
+
+
+def write(d, data):
+    p = Path(d) / ".credentials.json"
+    p.write_text(json.dumps(data))
+    return p
+
+
+class FakePost:
+    def __init__(self, reply=None, exc=None, on_call=None):
+        self.reply, self.exc, self.on_call, self.calls = reply, exc, on_call, []
+
+    def __call__(self, url, body):
+        self.calls.append((url, body))
+        if self.on_call:
+            self.on_call()
+        if self.exc:
+            raise self.exc
+        return self.reply
+
+
+REPLY = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 28800}
+
+
+def test_valid_token_is_used_without_refresh():
+    with tempfile.TemporaryDirectory() as d:
+        p = write(d, creds(NOW + 3600))
+        post = FakePost(REPLY)
+        assert co.access_token(p, NOW, post) == "old-access" and post.calls == []
+
+
+def test_expired_token_is_refreshed_and_saved_keeping_other_fields():
+    with tempfile.TemporaryDirectory() as d:
+        p = write(d, creds(NOW - 10))
+        post = FakePost(REPLY)
+        assert co.access_token(p, NOW, post) == "new-access"
+        url, body = post.calls[0]
+        assert url == co.TOKEN_URL and body == {"grant_type": "refresh_token", "refresh_token": "old-refresh",
+                                                "client_id": co.CLIENT_ID}
+        saved = json.loads(p.read_text())
+        o = saved["claudeAiOauth"]
+        assert o["accessToken"] == "new-access" and o["refreshToken"] == "new-refresh"
+        assert o["expiresAt"] == int((NOW + 28800) * 1000)
+        assert o["scopes"] == ["a"] and o["subscriptionType"] == "pro" and saved["mcpOAuth"] == {"keep": 1}
+        assert not (Path(d) / ".credentials.json.desk-tmp").exists()
+
+
+def test_nearly_expired_counts_as_expired():
+    with tempfile.TemporaryDirectory() as d:
+        p = write(d, creds(NOW + co.REFRESH_MARGIN_S - 1))
+        post = FakePost(REPLY)
+        co.access_token(p, NOW, post)
+        assert len(post.calls) == 1
+
+
+def test_cli_refreshed_meanwhile_keeps_its_file():
+    with tempfile.TemporaryDirectory() as d:
+        p = write(d, creds(NOW - 10))
+        post = FakePost(REPLY, on_call=lambda: write(d, creds(NOW + 9000, "cli-access", "cli-refresh")))
+        assert co.access_token(p, NOW, post) == "cli-access"
+        assert json.loads(p.read_text())["claudeAiOauth"]["refreshToken"] == "cli-refresh"
+
+
+def test_failures_raise_usage_error_and_leave_file_alone():
+    for exc in [urllib.error.HTTPError(co.TOKEN_URL, 400, "bad", {}, None), urllib.error.URLError("down")]:
+        with tempfile.TemporaryDirectory() as d:
+            p = write(d, creds(NOW - 10))
+            before = p.read_text()
+            try:
+                co.access_token(p, NOW, FakePost(exc=exc))
+                raise AssertionError("expected UsageError")
+            except co.UsageError:
+                pass
+            assert p.read_text() == before
+    for bad_reply in [{}, {"access_token": "a"}, {"access_token": "a", "refresh_token": "r", "expires_in": 0}, []]:
+        with tempfile.TemporaryDirectory() as d:
+            p = write(d, creds(NOW - 10))
+            before = p.read_text()
+            try:
+                co.access_token(p, NOW, FakePost(bad_reply))
+                raise AssertionError(f"expected UsageError for {bad_reply}")
+            except co.UsageError:
+                pass
+            assert p.read_text() == before
+    for content in [None, "{not json", json.dumps({"claudeAiOauth": {}})]:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / ".credentials.json"
+            if content is not None:
+                p.write_text(content)
+            try:
+                co.access_token(p, NOW, FakePost(REPLY))
+                raise AssertionError("expected UsageError")
+            except co.UsageError:
+                pass
+
+
+def test_parse_usage():
+    body = {"five_hour": {"utilization": 28.0, "resets_at": "2026-11-23T10:00:00.461666+00:00"},
+            "seven_day": {"utilization": 6, "resets_at": None}, "seven_day_opus": None}
+    u = co.parse_usage(body)
+    assert u == {"session": {"pct": 28.0, "resets_at": "2026-11-23T10:00:00.461666+00:00"},
+                 "week": {"pct": 6.0, "resets_at": None}}
+    assert co.parse_usage({"five_hour": None, "seven_day": {"utilization": True}}) == {"session": None, "week": None}
+    try:
+        co.parse_usage([])
+        raise AssertionError("expected UsageError")
+    except co.UsageError:
+        pass
+
+
+def test_poller_feeds_read_usage_and_wins_when_fresh():
+    usage = {"session": {"pct": 28.0, "resets_at": NOW + 3600}, "week": {"pct": 6.0, "resets_at": "2027-01-22T08:00:00Z"}}
+    poller = dl.AccountPoller(fetch=lambda: usage)
+    poller.poll_once(now=NOW - 30)
+    with tempfile.TemporaryDirectory() as d:
+        dd = Path(d) / "desk"
+        dd.mkdir()
+        (dd / "plan-usage-history.json").write_text(json.dumps(
+            {"samples": [{"t": (NOW - 600) * 1000, "u": {"fh": 0, "sd": 3}}]}))
+        u = dl.read_usage(NOW, str(Path(d) / "none.json"), [str(dd)], account=poller)
+    assert u["session"] == {"pct": 28, "resets_in": 3600, "age": 30, "stale": False, "source": "Claude account"}
+    assert u["week"]["source"] == "Claude account" and u["week"]["pct"] == 6
+
+
+def test_poller_keeps_last_good_result_on_error():
+    calls = {"n": 0}
+
+    def fetch():
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise co.UsageError("Usage request failed: URLError")
+        return {"session": {"pct": 10.0, "resets_at": None}, "week": None}
+    poller = dl.AccountPoller(fetch=fetch)
+    poller.poll_once(now=NOW)
+    poller.poll_once(now=NOW + 60)
+    assert poller.error == "Usage request failed: URLError"
+    r = poller.readings()
+    assert r["session"]["pct"] == 10.0 and r["session"]["at"] == NOW and "week" not in r
+
+
+if __name__ == "__main__":
+    tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
+    for name, fn in tests:
+        fn()
+        print("ok  ", name)
+    print(f"{len(tests)} passed")

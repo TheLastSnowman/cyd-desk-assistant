@@ -1,0 +1,84 @@
+{
+  "pet": {
+    "langchat_events": "{projects}/LangChat/events.jsonl",
+    "games": {
+      "processes": {
+        "EscapeFromTarkov.exe": "Tarkov",
+        "Contractors_Showdown.exe": "Contractors",
+        "ContractorsShowdown.exe": "Contractors",
+        "Iron Rebellion.exe": "Iron Rebellion"
+      }
+    }
+  },
+  "buttons": [
+    {
+      "id": "vr",
+      "label": "VR (Quest Link)",
+      "status": {
+        "service": "OVRService"
+      },
+      "on": [
+        "schtasks",
+        "/run",
+        "/tn",
+        "DeskAssistant-vr-on-meta"
+      ],
+      "off": [
+        "schtasks",
+        "/run",
+        "/tn",
+        "DeskAssistant-vr-off"
+      ],
+      "settle_seconds": 45
+    },
+    {
+      "id": "vr_vd",
+      "label": "VR (Virtual Desktop)",
+      "status": {
+        "service": "VirtualDesktop.Service.exe"
+      },
+      "on": [
+        "schtasks",
+        "/run",
+        "/tn",
+        "DeskAssistant-vr-on-vd"
+      ],
+      "off": [
+        "schtasks",
+        "/run",
+        "/tn",
+        "DeskAssistant-vr-off"
+      ],
+      "settle_seconds": 45
+    },
+    {
+      "id": "langchat",
+      "label": "LangChat",
+      "confirm": true,
+      "status": {
+        "http": "http://127.0.0.1:7860"
+      },
+      "on": [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "{here}/examples/langchat.ps1",
+        "-Action",
+        "on"
+      ],
+      "off": [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "{here}/examples/langchat.ps1",
+        "-Action",
+        "off"
+      ],
+      "settle_seconds": 120
+    }
+  ]
+}

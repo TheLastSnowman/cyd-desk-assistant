@@ -1,0 +1,841 @@
+"""Desk listener: serves the CYD desk assistant's Controls buttons and runs their commands.
+
+The display only ever sends a button id. What each id runs is defined here, in
+desk_config.json next to this file (copy desk_config.example.json), so nothing on the
+network can make this PC run an arbitrary command.
+
+    python desk_listener.py              run in the foreground
+    pythonw desk_listener.py             run with no window (for the Startup folder)
+    python desk_listener.py --check      print every button's state once and exit
+
+API (every /api call needs the header  X-Token: <token from desk_config.json>):
+    GET  /api/buttons         -> {"buttons": [{"id", "label", "state", "confirm"}]}
+    POST /api/press/<id>      -> {"ok": bool, "message": str}
+    GET  /api/usage           -> {"ok", "source", "age", "stale",
+                                  "session": {"pct", "resets_in"} | null, "week": {...} | null}
+                                 Claude usage limits; see "Claude usage" below
+    GET  /api/pet             -> {"ok", "name", "mood", "note", "battery", "fun", "rest", "age_days"}
+    POST /api/pet/<action>    -> the same plus "message"; action is charge | play | pet,
+                                 and play may add ?score=N (sparks caught in the mini-game)
+    POST /api/pet/wear/<slot>/<item>  slot head | neck | paint; item an unlocked id, or "none"
+                                 /api/pet also carries xp, stage, stage_name, next_stage_xp,
+                                 next_unlock, wear and the items list (see pet.ITEMS)
+                                 Volt the desk pet; see pet.py. "pet": false in the config
+                                 turns it off, {"name": ..., "night": [22, 7]} adjusts it
+    GET  /api/stats           -> {"ok", "cpu", "cores", "history": [cpu %...], "uptime",
+                                  "ram": {"pct", "used_gb", "total_gb"} | null, "disk": {...} | null}
+                                 this PC's load, for the display's PC > Monitor tab (sysstats.py)
+    GET  /api/radar?lat=&lon=&view=local|regional
+                              -> {"ok", "view", "frames": [{"time"}]}   the last hour of radar
+    GET  /api/radar/<time>.jpg?lat=&lon=&view=   -> image/jpeg, 320x178 (radar.py)
+                                 for the display's Clock > Radar tab. Needs Pillow
+    POST /api/busy?seconds=N&note=text   -> {"ok", "until"}  Volt works at his computer for N
+                                 seconds (default 120, at most 3600; 0 stops), showing the note
+                                 (default "Working on something"). For any script or tool that
+                                 wants him to look busy while it runs; see "Busy" in the README
+    GET  /health              -> {"ok": true}   (no token; for a quick reachability test)
+
+Discovery (so the display never needs this PC's IP address): the display broadcasts
+    DESKQ1 <nonce>                          UDP to port 8766 (DISCOVERY_PORT)
+and this listener answers the sender with
+    DESKA1 <http port> <hmac>               hmac = HMAC-SHA256(token, "DESKA1|<nonce>|<port>"), hex
+The display only trusts an answer whose hmac checks out, so another device on the
+network can't pose as this PC to collect the token.
+
+Button kinds
+    toggle  "status" + "on" + "off"   state is on/off; a press runs whichever flips it
+    action  "run"                     one-shot; state is "action"
+
+Status checks (a toggle's "status"; first key present wins)
+    {"service": "OVRService"}                 Windows service is RUNNING
+    {"http": "http://127.0.0.1:7860"}         URL answers at all (any HTTP status)
+    {"process": "langchat_console\\.py"}      a running process's command line matches the regex
+
+Commands are argv lists. "{projects}" expands to the folder holding this project
+(the parent of this repo) and "{here}" to this file's folder.
+
+After a press the button reads "busy" until its status changes or "settle_seconds"
+(default 20) passes, because most commands here only *start* something: the VR scripts
+(the VR scripts in examples/, say) re-launch themselves elevated and return at once.
+"""
+
+import hmac
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROJECTS = HERE.parent.parent
+CONFIG_PATH = HERE / "desk_config.json"
+LOG_PATH = HERE / "desk_listener.log"
+STATUS_CACHE_SECONDS = 2.0
+CREATE_NO_WINDOW = 0x08000000
+
+log = logging.getLogger("desk")
+
+
+# ---- config -----------------------------------------------------------------
+
+class ConfigError(Exception):
+    pass
+
+
+def expand(arg):
+    return str(arg).replace("{projects}", str(PROJECTS)).replace("{here}", str(HERE))
+
+
+def load_config(path=CONFIG_PATH):
+    """Read and validate desk_config.json. Raises ConfigError with a readable message."""
+    try:
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ConfigError(f"{path} not found - copy desk_config.example.json to it and edit it")
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{path} is not valid JSON: {e}")
+    if not isinstance(cfg, dict):
+        raise ConfigError("config must be a JSON object")
+
+    token = cfg.get("token")
+    if not isinstance(token, str) or len(token) < 12 or token.startswith("change-me"):
+        raise ConfigError('set "token" to a random string of 12+ characters (and the same in secrets.h)')
+    port = cfg.get("port", 8765)
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ConfigError('"port" must be a number from 1 to 65535')
+
+    buttons = cfg.get("buttons")
+    if not isinstance(buttons, list):
+        raise ConfigError('"buttons" must be a list')
+    seen = set()
+    for i, b in enumerate(buttons):
+        where = f"buttons[{i}]"
+        if not isinstance(b, dict):
+            raise ConfigError(f"{where} must be an object")
+        bid = b.get("id")
+        if not isinstance(bid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,23}", bid):
+            raise ConfigError(f"{where}: id must be 1-23 letters, digits, _ or -")
+        if bid in seen:
+            raise ConfigError(f"{where}: duplicate id {bid!r}")
+        seen.add(bid)
+        if not isinstance(b.get("label"), str) or not b["label"]:
+            raise ConfigError(f"{where}: needs a label")
+        if "run" in b:
+            _check_argv(b["run"], f"{where}.run")
+        else:
+            for key in ("on", "off"):
+                _check_argv(b.get(key), f"{where}.{key}")
+            status = b.get("status")
+            if not isinstance(status, dict) or not any(k in status for k in ("service", "http", "process")):
+                raise ConfigError(f'{where}: a toggle needs "status" with service, http or process')
+    account = cfg.get("account_usage", True)
+    if not isinstance(account, bool):
+        raise ConfigError('"account_usage" must be true or false')
+    pet = cfg.get("pet", {})
+    if pet is not False:
+        night = pet.get("night", [22, 7]) if isinstance(pet, dict) else None
+        if (not isinstance(pet, dict) or not isinstance(pet.get("name", "Volt"), str)
+                or not (isinstance(night, list) and len(night) == 2
+                        and all(isinstance(h, int) and 0 <= h <= 23 for h in night))):
+            raise ConfigError('"pet" must be false or {"name": "...", "night": [start hour, end hour]}')
+        if not isinstance(pet.get("langchat_events", ""), str):
+            raise ConfigError('"pet.langchat_events" must be the path to LangChat events.jsonl')
+        games = pet.get("games", {})
+        if games is not False and not (
+                isinstance(games, dict)
+                and isinstance(games.get("steam", True), bool)
+                and isinstance(games.get("processes", {}), dict)
+                and all(isinstance(k, str) and isinstance(v, str) and k and v
+                        for k, v in games.get("processes", {}).items())
+                and isinstance(games.get("ignore_steam_apps", []), list)
+                and all(isinstance(a, int) for a in games.get("ignore_steam_apps", []))):
+            raise ConfigError('"pet.games" must be false or {"steam": true/false, '
+                              '"processes": {"Game.exe": "Name"}, "ignore_steam_apps": [app ids]}')
+    return {"token": token, "port": port, "buttons": buttons, "account_usage": account, "pet": pet}
+
+
+def _check_argv(argv, where):
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        raise ConfigError(f"{where} must be a non-empty list of strings (program and arguments)")
+
+
+# ---- status checks ----------------------------------------------------------
+
+def service_running(name):
+    try:
+        out = subprocess.run(["sc", "query", name], capture_output=True, text=True,
+                             timeout=5, creationflags=CREATE_NO_WINDOW).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if "FAILED 1060" in out:  # service not installed
+        return False
+    m = re.search(r"STATE\s*:\s*\d+\s+(\w+)", out)
+    return None if not m else m.group(1) == "RUNNING"
+
+
+def http_up(url):
+    try:
+        urllib.request.urlopen(url, timeout=1.5).close()
+        return True
+    except urllib.error.HTTPError:
+        return True  # it answered
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def process_running(pattern):
+    script = ("$p = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $env:DESK_PATTERN };"
+              "if ($p) { 'yes' } else { 'no' }")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=CREATE_NO_WINDOW,
+                             env={**os.environ, "DESK_PATTERN": pattern}).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {"yes": True, "no": False}.get(out)
+
+
+def check_status(status):
+    """True / False, or None when it can't be determined."""
+    if "service" in status:
+        return service_running(status["service"])
+    if "http" in status:
+        return http_up(status["http"])
+    if "process" in status:
+        return process_running(status["process"])
+    return None
+
+
+def log_finished(proc, cmd):
+    """Wait for a launched command and log its exit code and output (WARNING if it failed)."""
+    raw, _ = proc.communicate()
+    out = (raw or b"").decode("utf-8", "replace").strip()
+    level = logging.INFO if proc.returncode == 0 else logging.WARNING
+    log.log(level, "exit %s: %s%s", proc.returncode, cmd,
+            "\n" + out if out else "")
+
+
+# ---- button state -----------------------------------------------------------
+
+class Desk:
+    def __init__(self, cfg, checker=check_status, launcher=None, clock=time.monotonic):
+        self.cfg = cfg
+        self.checker = checker
+        self.launcher = launcher or self._launch
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.pending = {}  # id -> {"until": t, "from": state before the press}
+        self.cache = (0.0, {})
+        self.refreshing = False   # a background status check is under way (buttons(wait=False))
+
+    def _launch(self, argv):
+        argv = [expand(a) for a in argv]
+        cmd = subprocess.list2cmdline(argv)
+        log.info("run: %s", cmd)
+        proc = subprocess.Popen(argv, cwd=str(HERE), creationflags=CREATE_NO_WINDOW,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        # The press is answered at once; this thread waits for the command and logs
+        # how it ended, so a script that fails is visible in the log, not silent.
+        threading.Thread(target=log_finished, args=(proc, cmd), daemon=True).start()
+
+    def _toggles(self):
+        return [b for b in self.cfg["buttons"] if "run" not in b]
+
+    def _raw_states(self):
+        now = self.clock()
+        stamp, states = self.cache
+        if now - stamp < STATUS_CACHE_SECONDS:
+            return states
+        toggles = self._toggles()
+        results = {}
+
+        def one(b):
+            try:
+                results[b["id"]] = self.checker(b["status"])
+            except Exception:
+                log.exception("status check failed for %s", b["id"])
+                results[b["id"]] = None
+
+        threads = [threading.Thread(target=one, args=(b,)) for b in toggles]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        states = {bid: {True: "on", False: "off"}.get(v, "unknown") for bid, v in results.items()}
+        self.cache = (now, states)
+        return states
+
+    def _cached_states(self):
+        """The last status reading, however old, with a fresh one started in the
+        background if it's stale: for callers that can't wait the ~1.5 s checks take."""
+        stamp, states = self.cache
+        if self.clock() - stamp >= STATUS_CACHE_SECONDS:
+            with self.lock:
+                start, self.refreshing = not self.refreshing, True
+            if start:
+                def run():
+                    try:
+                        self._raw_states()
+                    finally:
+                        self.refreshing = False
+                threading.Thread(target=run, daemon=True).start()
+        return states
+
+    def buttons(self, wait=True):
+        """[{id, label, state, confirm}]. wait=False answers from the last reading at once
+        (the pet uses that: the display's idle screen gives /api/pet only 1.5 s)."""
+        raw = self._raw_states() if wait else self._cached_states()
+        now = self.clock()
+        out = []
+        with self.lock:
+            for b in self.cfg["buttons"]:
+                bid = b["id"]
+                if "run" in b:
+                    state = "action"
+                else:
+                    state = raw.get(bid, "unknown")
+                p = self.pending.get(bid)
+                if p:
+                    if now >= p["until"] or (state != p["from"] and state != "unknown"):
+                        del self.pending[bid]
+                    else:
+                        state = "busy"
+                out.append({"id": bid, "label": b["label"], "state": state,
+                            "confirm": bool(b.get("confirm", False))})
+        return out
+
+    def press(self, bid):
+        b = next((b for b in self.cfg["buttons"] if b["id"] == bid), None)
+        if b is None:
+            return 404, {"ok": False, "message": f"No button {bid!r}"}
+        now = self.clock()
+        with self.lock:
+            p = self.pending.get(bid)
+            if p and now < p["until"]:
+                return 409, {"ok": False, "message": f"{b['label']} is still working"}
+        if "run" in b:
+            argv, before, verb = b["run"], "action", "Running"
+        else:
+            self.cache = (0.0, {})  # decide from a fresh reading
+            before = self._raw_states().get(bid, "unknown")
+            if before == "unknown":
+                return 409, {"ok": False, "message": f"Can't tell if {b['label']} is on or off"}
+            turning_on = before == "off"
+            argv, verb = (b["on"], "Turning on") if turning_on else (b["off"], "Turning off")
+        try:
+            self.launcher(argv)
+        except OSError as e:
+            log.error("press %s failed: %s", bid, e)
+            return 500, {"ok": False, "message": f"Couldn't start: {e.strerror or e}"[:60]}
+        with self.lock:
+            self.pending[bid] = {"until": now + float(b.get("settle_seconds", 20)), "from": before}
+        self.cache = (0.0, {})
+        return 200, {"ok": True, "message": f"{verb} {b['label']}"[:60]}
+
+
+# ---- HTTP -------------------------------------------------------------------
+
+PET_LOCK = threading.Lock()
+LANGCHAT = None   # LangChatActivity watching LangChat's events.jsonl, if configured; set by main()
+BUSY_DEFAULT_SECONDS = 120
+BUSY_MAX_SECONDS = 3600
+BUSY_NOTE = "Working on something"
+
+
+class Busy:
+    """Volt works while something has said it's busy (POST /api/busy), until it runs out."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self.until = 0.0
+        self.note = ""
+
+    def set(self, query):
+        """Apply a /api/busy query string. Returns (ok, message or seconds left)."""
+        q = urllib.parse.parse_qs(query)
+        try:
+            seconds = int(q.get("seconds", [BUSY_DEFAULT_SECONDS])[0])
+        except ValueError:
+            return False, "seconds must be a whole number"
+        if not 0 <= seconds <= BUSY_MAX_SECONDS:
+            return False, f"seconds must be 0 to {BUSY_MAX_SECONDS}"
+        note = "".join(c for c in q.get("note", [""])[0] if " " <= c <= "~").strip()[:40]
+        self.note = note or BUSY_NOTE
+        self.until = self.clock() + seconds
+        return True, seconds
+
+    def poll(self):
+        return self.note if self.clock() < self.until else None
+
+
+BUSY = Busy()
+GAMES = None      # GameWatcher (games.py); set by main()
+
+
+def usage_peak():
+    """The higher of the two Claude usage dials, if either is fresh; else None."""
+    try:
+        u = read_usage()
+    except Exception:
+        log.exception("usage read for the pet failed")
+        return None
+    pcts = [d["pct"] for d in (u.get("session"), u.get("week")) if d and not d["stale"]]
+    return max(pcts) if pcts else None
+
+
+def pet_view(desk, pet, action=None, score=None, wear=None):
+    """What /api/pet returns, after an optional Charge/Play/Pet (Play may carry a game
+    score) or a change of clothes (wear = (slot, item))."""
+    if pet is None:
+        return {"ok": False, "message": "The pet is turned off in desk_config.json"}
+    buttons = desk.buttons(wait=False)   # it only looks for on/off changes; never wait
+    peak = usage_peak()
+    with PET_LOCK:
+        work = (LANGCHAT.poll() if LANGCHAT else None) or BUSY.poll()
+        game = GAMES.poll() if GAMES else None
+        pet.watch(buttons)
+        if wear:
+            return pet.wear(*wear, usage_pct=peak, work=work, game=game)
+        return pet.act(action, peak, score, work, game) if action else pet.view(peak, work=work, game=game)
+
+
+def make_handler(desk, token, pet=None):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "DeskListener/1"
+
+        def log_message(self, fmt, *args):
+            log.debug("%s %s", self.address_string(), fmt % args)
+
+        def _send(self, code, body):
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send_jpeg(self, data):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _radar(self, path, query):
+            where = radar.parse_query(urllib.parse.parse_qs(query))
+            if where is None:
+                return self._send(400, {"ok": False, "message": "bad lat/lon/view"})
+            if RADAR is None:
+                return self._send(200, {"ok": False, "message": "Radar is off on the PC"})
+            if path == "/api/radar":
+                return self._send(200, RADAR.index(*where))
+            m = re.fullmatch(r"/api/radar/(\d{1,12})\.jpg", path)
+            if not m:
+                return self._send(404, {"ok": False, "message": "not found"})
+            try:
+                data = RADAR.image(int(m.group(1)), *where)
+            except (OSError, ValueError) as e:
+                log.warning("radar frame %s failed: %s", m.group(1), e)
+                return self._send(502, {"ok": False, "message": "radar fetch failed"})
+            if data is None:
+                return self._send(404, {"ok": False, "message": "no such frame"})
+            self._send_jpeg(data)
+
+        def _authorized(self):
+            given = self.headers.get("X-Token", "")
+            if hmac.compare_digest(given.encode(), token.encode()):
+                return True
+            log.warning("bad token from %s", self.address_string())
+            self._send(401, {"ok": False, "message": "bad token"})
+            return False
+
+        def do_GET(self):
+            if self.path == "/health":
+                return self._send(200, {"ok": True})
+            if self.path == "/api/buttons":
+                if self._authorized():
+                    self._send(200, {"buttons": desk.buttons()})
+                return
+            if self.path == "/api/usage":
+                if self._authorized():
+                    self._send(200, read_usage())
+                return
+            if self.path == "/api/pet":
+                if self._authorized():
+                    self._send(200, pet_view(desk, pet))
+                return
+            path, _, query = self.path.partition("?")
+            if path == "/api/radar" or path.startswith("/api/radar/"):
+                if self._authorized():
+                    self._radar(path, query)
+                return
+            if self.path == "/api/stats":
+                if self._authorized():
+                    self._send(200, STATS.view() if STATS else {"ok": False, "message": "no stats"})
+                return
+            self._send(404, {"ok": False, "message": "not found"})
+
+        def do_POST(self):
+            m = re.fullmatch(r"/api/pet/wear/(head|neck|paint)/([a-z]{1,16})", self.path)
+            if m:
+                if self._authorized():
+                    try:
+                        body = pet_view(desk, pet, wear=(m.group(1), m.group(2)))
+                    except ValueError:
+                        return self._send(404, {"ok": False, "message": "No such item"})
+                    log.info("pet wear %s %s -> %s", m.group(1), m.group(2), body.get("message", ""))
+                    self._send(200, body)
+                return
+            m = re.fullmatch(r"/api/pet/(charge|pet|play)(?:\?score=(\d{1,3}))?", self.path)
+            if m and (m.group(2) is None or m.group(1) == "play"):
+                if self._authorized():
+                    score = int(m.group(2)) if m.group(2) is not None else None
+                    body = pet_view(desk, pet, action=m.group(1), score=score)
+                    log.info("pet %s -> %s", m.group(1), body.get("message", ""))
+                    self._send(200, body)
+                return
+            path, _, query = self.path.partition("?")
+            if path == "/api/busy":
+                if self._authorized():
+                    ok, info = BUSY.set(query)
+                    self._send(200 if ok else 400, {"ok": True, "until": int(BUSY.until)} if ok
+                               else {"ok": False, "message": info})
+                return
+            m = re.fullmatch(r"/api/press/([A-Za-z0-9_-]{1,23})", self.path)
+            if not m:
+                return self._send(404, {"ok": False, "message": "not found"})
+            if self._authorized():
+                code, body = desk.press(m.group(1))
+                log.info("press %s -> %s %s", m.group(1), code, body["message"])
+                self._send(code, body)
+
+    return Handler
+
+
+# ---- Claude usage -----------------------------------------------------------
+# Sources, freshest wins per dial:
+#   0. Live from the Claude account (claude_oauth.py): the numbers /usage shows,
+#      polled every minute with Claude Code's sign-in token. Turn off with
+#      "account_usage": false in desk_config.json. The rest need no credentials:
+#   1. Claude Code's status-line payload. ~/.claude/statusline-command.sh saves the
+#      JSON Claude Code pipes to it; rate_limits.five_hour / seven_day carry
+#      used_percentage and resets_at. Live while Claude Code (the CLI) is running.
+#   2. Claude Desktop's Local Storage (LevelDB): a five-hour record
+#      {"utilization": fraction, "resetsAt": s, "observedAt": s}, rewritten as the
+#      app is used and deleted when there is no current window.
+#   3. Claude Desktop's plan-usage-history.json: occasional samples of both
+#      percentages (fh, sd), no reset times.
+# Each dial (session = five-hour, week = seven-day) takes the freshest source that
+# has it, and is marked stale after USAGE_STALE_SECONDS.
+
+import datetime
+import glob
+
+import leveldb_lite
+from langchat_activity import LangChatActivity
+from games import GameWatcher
+from pet import Pet
+from sysstats import SysMonitor
+import radar
+
+STATS = None      # SysMonitor, started by main()
+RADAR = None      # radar.Radar unless "radar": false in the config
+
+USAGE_STALE_SECONDS = 1800
+STATUSLINE_PAYLOAD = Path.home() / ".claude" / "statusline-payload.json"
+DESKTOP_USAGE_KEY = b"ochre_heron_tide"   # stable part of the obfuscated Local Storage key
+EPOCH_MIN, EPOCH_MAX = 1_577_836_800, 4_102_444_800   # 2020..2100: rejects junk timestamps
+
+
+def desktop_dirs():
+    """Claude Desktop data folders: the Store build's Claude-Data, its packaged
+    Roaming copy, and the classic Claude folder under APPDATA."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    roaming = os.environ.get("APPDATA", "")
+    return (glob.glob(os.path.join(local, "Claude-Data", "*"))
+            + glob.glob(os.path.join(local, "Packages", "Claude_*", "LocalCache", "Roaming", "Claude"))
+            + [os.path.join(roaming, "Claude")])
+
+
+def _num(v):
+    return None if isinstance(v, bool) or not isinstance(v, (int, float)) else float(v)
+
+
+def _pct(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if 0 <= v <= 1000 else None  # may pass 100 when over a limit
+
+
+def _epoch(v):
+    """resets_at as epoch seconds: accepts seconds, milliseconds or an ISO-8601 string."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) / 1000 if v > 1e11 else float(v)
+    if isinstance(v, str):
+        try:
+            d = datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        return d.timestamp()
+    return None
+
+
+def _reading(source, at, pct, resets_at=None):
+    return {"source": source, "at": at, "pct": pct, "resets_at": resets_at}
+
+
+def readings_from_statusline(payload, mtime):
+    """{'session': reading|None, 'week': reading|None} from a status-line payload."""
+    limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+    out = {}
+    for name, key in (("session", "five_hour"), ("week", "seven_day")):
+        w = limits.get(key) if isinstance(limits, dict) else None
+        pct = _pct(w.get("used_percentage")) if isinstance(w, dict) else None
+        out[name] = None if pct is None else _reading("Claude Code", mtime, pct, _epoch(w.get("resets_at")))
+    return out
+
+
+def readings_from_history(history):
+    """Both windows from plan-usage-history.json's newest valid sample."""
+    samples = history.get("samples") if isinstance(history, dict) else None
+    best = None
+    for s in samples if isinstance(samples, list) else []:
+        if isinstance(s, dict) and _num(s.get("t")) is not None and isinstance(s.get("u"), dict):
+            if best is None or s["t"] > best["t"]:
+                best = s
+    if best is None:
+        return {"session": None, "week": None}
+    at = best["t"] / 1000
+    fh, sd = _pct(best["u"].get("fh")), _pct(best["u"].get("sd"))
+    return {"session": None if fh is None else _reading("Claude Desktop", at, fh),
+            "week": None if sd is None else _reading("Claude Desktop", at, sd)}
+
+
+def reading_from_local_storage(values):
+    """The five-hour reading from Local Storage values ({key: raw bytes}), or None.
+    Chromium frames each value as one prefix byte (0 = UTF-16-LE, else 8-bit) then text."""
+    best = None
+    for raw in values.values():
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw[1:].decode("utf-16-le" if raw[0] == 0 else "utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        at, util = _num(rec.get("observedAt")), _num(rec.get("utilization"))
+        if at is None or util is None or not EPOCH_MIN <= at <= EPOCH_MAX or not 0 <= util <= 10:
+            continue
+        if best is None or at > best["at"]:
+            best = _reading("Claude Desktop", at, util * 100, _epoch(rec.get("resetsAt")))
+    return best
+
+
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8")), os.path.getmtime(path)
+    except (OSError, ValueError):
+        return None, None
+
+
+class AccountPoller:
+    """Polls the live usage endpoint (claude_oauth) in the background, so /api/usage
+    never waits on the network. Holds the last good reply and the last error."""
+
+    def __init__(self, every=60, fetch=None):
+        import claude_oauth
+        self.every = every
+        self.fetch = fetch or claude_oauth.fetch_usage
+        self.errors = (claude_oauth.UsageError,)
+        self.lock = threading.Lock()
+        self.result = None   # (fetched_at, parsed usage)
+        self.error = None
+
+    def poll_once(self, now=None):
+        now = time.time() if now is None else now
+        try:
+            usage = self.fetch()
+        except self.errors as e:
+            with self.lock:
+                if str(e) != self.error:
+                    log.warning("account usage: %s", e)
+                self.error = str(e)
+            return
+        with self.lock:
+            if self.error:
+                log.info("account usage working again")
+            self.result, self.error = (now, usage), None
+
+    def run(self):
+        while True:
+            self.poll_once()
+            time.sleep(self.every)
+
+    def readings(self):
+        with self.lock:
+            if not self.result:
+                return {}
+            at, usage = self.result
+        return {k: _reading("Claude account", at, w["pct"], _epoch(w["resets_at"]))
+                for k, w in usage.items() if w}
+
+
+def gather_readings(payload_path=None, dirs=None, account=None):
+    found = {"session": [], "week": []}
+
+    def add(r):
+        for k in found:
+            if r.get(k):
+                found[k].append(r[k])
+
+    if account is not None:
+        add(account.readings())
+    payload, mtime = _read_json(payload_path or STATUSLINE_PAYLOAD)
+    if payload is not None:
+        add(readings_from_statusline(payload, mtime))
+    for d in desktop_dirs() if dirs is None else dirs:
+        hist, _ = _read_json(os.path.join(d, "plan-usage-history.json"))
+        if hist is not None:
+            add(readings_from_history(hist))
+        values = leveldb_lite.newest_values(os.path.join(d, "Local Storage", "leveldb"),
+                                            lambda k: DESKTOP_USAGE_KEY in k)
+        r = reading_from_local_storage(values)
+        if r:
+            found["session"].append(r)
+    return found
+
+
+ACCOUNT = None   # the AccountPoller started by main(); None in tests and --check
+
+
+def read_usage(now=None, payload_path=None, dirs=None, account=None):
+    """What /api/usage returns. Reset times go out as seconds from now."""
+    now = time.time() if now is None else now
+    found = gather_readings(payload_path, dirs, account if account is not None else ACCOUNT)
+
+    def dial(readings):
+        if not readings:
+            return None
+        r = max(readings, key=lambda r: r["at"])   # ties: the first listed (status line) wins
+        pct, resets_in = r["pct"], None
+        if r["resets_at"] is not None:
+            resets_in = int(r["resets_at"] - now)
+            if resets_in <= 0:             # that window has ended; a new one starts empty
+                pct, resets_in = 0, None
+        age = max(0, int(now - r["at"]))
+        return {"pct": round(pct), "resets_in": resets_in, "age": age,
+                "stale": age > USAGE_STALE_SECONDS, "source": r["source"]}
+
+    session, week = dial(found["session"]), dial(found["week"])
+    if session is None and week is None:
+        return {"ok": False, "message": "No Claude usage found yet"}
+    return {"ok": True, "session": session, "week": week}
+
+
+# ---- discovery --------------------------------------------------------------
+
+DISCOVERY_PORT = 8766
+_QUERY = re.compile(rb"DESKQ1 ([0-9a-f]{16,64})")
+
+
+def discovery_reply(token, http_port, packet):
+    """Answer to a discovery packet, or None if it isn't a well-formed query."""
+    m = _QUERY.fullmatch(packet.strip())
+    if not m:
+        return None
+    nonce = m.group(1).decode()
+    mac = hmac.new(token.encode(), f"DESKA1|{nonce}|{http_port}".encode(), "sha256").hexdigest()
+    return f"DESKA1 {http_port} {mac}".encode()
+
+
+def serve_discovery(token, http_port, port=DISCOVERY_PORT, ready=None):
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", port))
+    if ready:
+        ready(sock)
+    while True:
+        try:
+            packet, addr = sock.recvfrom(256)
+        except OSError:
+            return  # socket closed
+        reply = discovery_reply(token, http_port, packet)
+        if reply:
+            log.info("discovery from %s", addr[0])
+            sock.sendto(reply, addr)
+
+
+def main(argv):
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.FileHandler(LOG_PATH, encoding="utf-8")]
+        + ([logging.StreamHandler()] if sys.stderr else []))
+    try:
+        cfg = load_config()
+    except ConfigError as e:
+        log.error("config: %s", e)
+        return 2
+    desk = Desk(cfg)
+    if "--check" in argv:
+        for b in desk.buttons():
+            print(f"{b['id']:<16} {b['state']:<8} {b['label']}")
+        g = cfg["pet"].get("games", {}) if cfg["pet"] else False
+        print("game running:", (GameWatcher(processes=g.get("processes", {})).poll() if g else None) or "none")
+        mon = SysMonitor()
+        mon.step(); time.sleep(1); mon.step()
+        print("stats:", json.dumps(mon.view()))
+        return 0
+    pet_cfg = cfg.get("pet", {})
+    pet = None
+    if pet_cfg is not False:
+        pet = Pet(HERE / "pet_state.json", name=pet_cfg.get("name", "Volt"),
+                  night=pet_cfg.get("night", (22, 7)))
+        global LANGCHAT
+        if pet_cfg.get("langchat_events"):    # opt-in; see examples/README.md
+            LANGCHAT = LangChatActivity(expand(pet_cfg["langchat_events"]))
+        games = pet_cfg.get("games", {})
+        if games is not False:
+            global GAMES
+            GAMES = GameWatcher(processes=games.get("processes", {}),
+                                steam=games.get("steam", True), ignore=games.get("ignore_steam_apps", []))
+    global STATS, RADAR
+    STATS = SysMonitor()
+    if cfg.get("radar", True) is not False:
+        RADAR = radar.Radar(HERE / "radar_cache")
+    threading.Thread(target=STATS.run, daemon=True).start()
+    server = ThreadingHTTPServer(("0.0.0.0", cfg["port"]), make_handler(desk, cfg["token"], pet))
+    threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()
+    if cfg.get("account_usage", True):
+        global ACCOUNT
+        ACCOUNT = AccountPoller(every=60)
+        threading.Thread(target=ACCOUNT.run, daemon=True).start()
+    log.info("listening on port %d (discovery on UDP %d) with %d buttons",
+             cfg["port"], DISCOVERY_PORT, len(cfg["buttons"]))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
