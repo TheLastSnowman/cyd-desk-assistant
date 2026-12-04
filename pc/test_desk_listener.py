@@ -430,6 +430,22 @@ def test_log_finished_records_exit_code_and_output():
     assert bad.levelno == logging.WARNING and "exit 3: cmd3" in bad.getMessage() and "said 3" in bad.getMessage()
 
 
+def test_second_listener_cannot_take_the_port():
+    # The watchdog task relies on this: a second copy must fail to bind, not share
+    # the port (which SO_REUSEADDR would allow on Windows).
+    from http.server import BaseHTTPRequestHandler
+    first = dl.ListenerServer(("0.0.0.0", 0), BaseHTTPRequestHandler)
+    try:
+        try:
+            dl.ListenerServer(("0.0.0.0", first.server_address[1]), BaseHTTPRequestHandler)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("second listener bound the same port")
+    finally:
+        first.server_close()
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

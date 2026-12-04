@@ -784,11 +784,55 @@ def serve_discovery(token, http_port, port=DISCOVERY_PORT, ready=None):
             sock.sendto(reply, addr)
 
 
+class ListenerServer(ThreadingHTTPServer):
+    """Takes the port exclusively, so a second copy fails to start.
+
+    Python sets SO_REUSEADDR, which on Windows lets another process bind the same
+    port and take some of its requests. The watchdog task starts the listener
+    every few minutes and relies on the bind failing when one is already running.
+    """
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            import socket
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+_FAULT_FILE = None  # faulthandler needs the file kept open
+
+
+def install_crash_logging():
+    """Send uncaught exceptions and hard crashes to the log.
+
+    pythonw has no console, so without this a crash leaves no trace at all.
+    """
+    import faulthandler
+    global _FAULT_FILE
+
+    def on_main(exc_type, exc, tb):
+        if not issubclass(exc_type, KeyboardInterrupt):
+            log.critical("uncaught exception, listener stopping", exc_info=(exc_type, exc, tb))
+
+    def on_thread(args):
+        if args.exc_type is not SystemExit:
+            name = args.thread.name if args.thread else "?"
+            log.critical("uncaught exception in thread %s", name,
+                         exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook = on_main
+    threading.excepthook = on_thread
+    _FAULT_FILE = open(LOG_PATH, "a", encoding="utf-8")
+    faulthandler.enable(_FAULT_FILE)
+
+
 def main(argv):
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.FileHandler(LOG_PATH, encoding="utf-8")]
         + ([logging.StreamHandler()] if sys.stderr else []))
+    install_crash_logging()
     try:
         cfg = load_config()
     except ConfigError as e:
@@ -821,8 +865,13 @@ def main(argv):
     STATS = SysMonitor()
     if cfg.get("radar", True) is not False:
         RADAR = radar.Radar(HERE / "radar_cache")
+    try:
+        server = ListenerServer(("0.0.0.0", cfg["port"]), make_handler(desk, cfg["token"], pet))
+    except OSError as e:
+        # Normal when the watchdog task fires while a listener is already up.
+        log.debug("port %d busy (%s); another listener is running", cfg["port"], e)
+        return 0
     threading.Thread(target=STATS.run, daemon=True).start()
-    server = ThreadingHTTPServer(("0.0.0.0", cfg["port"]), make_handler(desk, cfg["token"], pet))
     threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()
     if cfg.get("account_usage", True):
         global ACCOUNT
