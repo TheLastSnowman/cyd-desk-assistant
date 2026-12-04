@@ -1409,6 +1409,9 @@ uint16_t colorOf(char c) {
     case 'w': return paintOf(3);
     case 'a': return rgb(242, 165, 65);
     case 'v': return rgb(12, 17, 24);
+    case 'e': return rgb(245, 240, 225);   // the hatchling's eggshell
+    case 'f': return rgb(200, 192, 175);
+    case 'z': return rgb(120, 180, 230);
     default: return C.bg;
   }
 }
@@ -2048,9 +2051,12 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
     for (int x = 0; x < VOLT_W; x++)
       if (rows[y][x] != '.') px(x, y, colorOf(rows[y][x]));
   if (e.gear) gearItem(e.gear, n, rows);
+  // From here on everything is drawn on his head, which sits lower on the young.
+  const int bodyDY = DY;
+  DY += VOLT_HEAD_DY[stage];
 
   const uint16_t eye = rgb(94, 230, 255);
-  const int w = 4, h = 5;
+  const int w = 4, h = stage == 0 ? 6 : 5;   // a hatchling's eyes are bigger
   if (m == PM_NERVOUS) lookX = n / 6 % 2 ? 2 : -2;   // darting glances
   if (m == PM_WORKING) { lookY = 1; lookX = (int)(n / 10 % 3) - 1; }   // reading across the screen
   if (m == PM_GAMING) { lookY = 0; lookX = n % 64 < 10 ? 0 : (int)(n / 5 % 3) - 1; }   // tracking the action
@@ -2086,6 +2092,7 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
           bool sadCut = m == PM_SAD && y <= top + 1 && inner;
           if (!corner && !sadCut) px(x, y, eye);
         }
+      if (stage <= 1) px(ex + 1, top + 1, rgb(235, 250, 255));   // a young shine
     }
   }
 
@@ -2149,8 +2156,28 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
     }
     px(24, 26 + t, ol); px(25, 26 + t, ol);
   }
-  if (wearingHead) headItem(e.head, n, -p.b, stage == 0 ? 3 : 1);
+  static const int8_t ANT_Y[VOLT_STAGES] = {3, 2, 1, 1};   // antenna bulb row (tools/bake_volt.js ANT_TOP)
+  if (wearingHead) headItem(e.head, n, -p.b, ANT_Y[stage]);
   if (e.neck) neckItem(e.neck, n, -p.b);
+  if (stage == 0) {   // the hatchling, popping out of his egg: the bottom half in front of
+                      // him, and the top on his head unless something else is
+    const int headDY = DY;
+    DY = bodyDY;
+    for (int y = 0; y < VOLT_H; y++)
+      for (int x = 0; x < VOLT_W; x++)
+        if (VOLT_EGG[y][x] != '.') px(x, y, colorOf(VOLT_EGG[y][x]));
+    const bool hatted = wearingHead || holidayOnHead || (e.beanie && !hatCoversBeanie(e.holiday));
+    if (!hatted)
+      for (int y = 0; y < VOLT_H; y++)
+        for (int x = 0; x < VOLT_W; x++)
+          if (VOLT_EGG_CAP[y][x] != '.') px(x, y - p.b, colorOf(VOLT_EGG_CAP[y][x]));
+    DY = headDY;
+  }
+  if (stage == 3 && e.charge < 0 && n % 24 < 4) {   // a Champion crackles: sparks jump off the antennae
+    const uint16_t spark = n % 2 ? colorOf('a') : rgb(255, 245, 200);
+    const int sx = n % 48 < 24 ? 10 : 29, t = -p.b;
+    px(sx, t, spark); px(sx + 1, t - 1, spark); px(sx + (n % 4 < 2 ? 0 : 2), t + 1, spark);
+  }
   if (e.holiday) {
     holidayHat(e.holiday, n, -p.b);
     if (e.holiday == HOL_VALENTINE) {          // blushing all fortnight
@@ -2164,6 +2191,8 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
     }
   }
   if (e.charge >= 0) {                         // plugged in: cable, chest gauge, crackling antennae
+    const int headDY = DY;
+    DY = bodyDY;                               // cable, plug and gauge are on the body
     const uint16_t green = rgb(80, 220, 120), grey = rgb(170, 175, 185), amber = colorOf('a'),
                    hot = rgb(255, 245, 200), dark = rgb(20, 24, 32);
     // Cable along the floor and up into a plug on his left side; pulses run along it.
@@ -2188,6 +2217,7 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
       for (int x = 17; x <= 22; x++) px(x, y, green);
     }
     // Antennae flash and sparks crackle around his head.
+    DY = headDY;
     if (n & 1) for (int y = 0; y <= 2; y++) for (int x : {11, 12, 13, 26, 27, 28}) px(x, y - p.b, hot);
     static const int8_t SPK[6][2] = {{8, 2}, {16, 0}, {23, 0}, {31, 2}, {6, 8}, {33, 8}};
     for (int k = 0; k < 6; k++)
