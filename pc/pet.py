@@ -81,19 +81,41 @@ def decay(state, now, night=(22, 7), localtime=time.localtime):
 # up takes days of care rather than a minute of tapping. It never goes down.
 STAGES = [(0, "Hatchling"), (15, "Young"), (60, "Grown"), (250, "Champion")]
 DAILY_XP_CAP = 12
-# (id, slot, name, xp needed), in unlock order. "steel" paint is the default look.
+# (id, slot, name, xp needed), in unlock order. "steel" paint is the default look. Names stay
+# within 12 characters: the Style screen has room for about that between its arrows. The
+# last few come after Champion, so there is still something to grow towards.
 ITEMS = [
     ("flower", "head", "Flower", 5),
     ("bowtie", "neck", "Bow tie", 10),
+    ("cobalt", "paint", "Cobalt paint", 15),
     ("mint", "paint", "Mint paint", 20),
+    ("sprout", "head", "Sprout", 25),
     ("headphones", "head", "Headphones", 30),
+    ("belt", "gear", "Tool belt", 35),
+    ("necktie", "neck", "Necktie", 38),
     ("bandana", "neck", "Bandana", 45),
+    ("rose", "paint", "Rose paint", 55),
+    ("propeller", "head", "Propeller", 65),
+    ("chainmail", "gear", "Chainmail", 70),
     ("sunset", "paint", "Sunset paint", 80),
+    ("lei", "neck", "Flower lei", 95),
+    ("ruby", "paint", "Ruby paint", 105),
+    ("wingguards", "gear", "Wing guards", 110),
     ("medal", "neck", "Medal", 120),
+    ("halo", "head", "Halo", 140),
+    ("knight", "gear", "Knight armor", 150),
+    ("bell", "neck", "Bell collar", 160),
+    ("moss", "paint", "Moss paint", 180),
+    ("cape", "gear", "Hero cape", 190),
     ("crown", "head", "Crown", 200),
+    ("viking", "head", "Viking helm", 225),
     ("gold", "paint", "Gold paint", 250),
+    ("goldarmor", "gear", "Gold armor", 260),
+    ("pendant", "neck", "Gem pendant", 275),
+    ("night", "paint", "Night paint", 300),
+    ("prism", "paint", "Prism paint", 350),
 ]
-SLOTS = ("head", "neck", "paint")
+SLOTS = ("head", "neck", "paint", "gear")   # gear: on the body, so no holiday hat hides it
 
 
 def stage_of(xp):
@@ -151,7 +173,8 @@ def growth_view(state):
         "xp": int(xp), "stage": st, "stage_name": STAGES[st][1],
         "next_stage_xp": STAGES[st + 1][0] if st + 1 < len(STAGES) else None,
         "next_unlock": {"name": nxt[0], "xp": nxt[1]} if nxt else None,
-        "wear": {"head": w.get("head"), "neck": w.get("neck"), "paint": w.get("paint") or "steel"},
+        "wear": {"head": w.get("head"), "neck": w.get("neck"), "paint": w.get("paint") or "steel",
+                 "gear": w.get("gear")},
         "items": [{"id": i, "slot": sl, "name": n, "xp": need, "unlocked": xp >= need} for i, sl, n, need in ITEMS],
     }
 

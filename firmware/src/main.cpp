@@ -542,14 +542,14 @@ struct Pet {
   char stageName[16] = "";
   char nextUnlock[24] = "";
   int nextUnlockXp = -1;
-  char wear[3][16] = {"", "", "steel"};    // head, neck, paint ("" = nothing)
-  char preview[3][16] = {"", "", ""};      // a locked item being tried on in Style (not saved)
+  char wear[4][16] = {"", "", "steel", ""};   // head, neck, paint, gear ("" = nothing)
+  char preview[4][16] = {"", "", "", ""};     // a locked item being tried on in Style (not saved)
   int previewStage = -1;                   // Style: tap the stage name to preview each stage
-  struct Item { char id[16], name[18]; uint8_t slot; int xp; bool unlocked; } items[12];
+  struct Item { char id[16], name[18]; uint8_t slot; int xp; bool unlocked; } items[32];
   int itemCount = 0;
 } pet;
-enum Slot { SLOT_HEAD, SLOT_NECK, SLOT_PAINT };
-static const char *const SLOT_NAMES[3] = {"head", "neck", "paint"};
+enum Slot { SLOT_HEAD, SLOT_NECK, SLOT_PAINT, SLOT_GEAR, SLOT_COUNT };
+static const char *const SLOT_NAMES[SLOT_COUNT] = {"head", "neck", "paint", "gear"};
 static uint32_t nextPet = 0;
 static const uint32_t PET_STALE_MS = 10 * 60000UL;   // older than this, guess the mood locally
 
@@ -650,13 +650,33 @@ static Holiday currentHoliday(int *daysOut = nullptr) {
 }
 
 // Closet items (pc/pet.py ITEMS); ids the firmware doesn't know are just not drawn.
-enum HeadItem { HEAD_NONE, HEAD_FLOWER, HEAD_PHONES, HEAD_CROWN };
-enum NeckItem { NECK_NONE, NECK_BOWTIE, NECK_BANDANA, NECK_MEDAL };
-enum Paint { PAINT_STEEL, PAINT_MINT, PAINT_SUNSET, PAINT_GOLD };
+// Each *_IDS table is in its enum's order.
+enum HeadItem { HEAD_NONE, HEAD_FLOWER, HEAD_PHONES, HEAD_CROWN, HEAD_SPROUT, HEAD_PROPELLER,
+                HEAD_HALO, HEAD_VIKING, HEAD_COUNT };
+enum NeckItem { NECK_NONE, NECK_BOWTIE, NECK_BANDANA, NECK_MEDAL, NECK_TIE, NECK_LEI, NECK_BELL,
+                NECK_PENDANT, NECK_COUNT };
+enum GearItem { GEAR_NONE, GEAR_BELT, GEAR_CHAINMAIL, GEAR_WINGGUARDS, GEAR_KNIGHT, GEAR_CAPE,
+                GEAR_GOLD, GEAR_COUNT };
+enum Paint { PAINT_STEEL, PAINT_MINT, PAINT_SUNSET, PAINT_GOLD, PAINT_COBALT, PAINT_ROSE, PAINT_RUBY,
+             PAINT_MOSS, PAINT_NIGHT, PAINT_PRISM, PAINT_COUNT };
+static const char *const HEAD_IDS[HEAD_COUNT] = {"", "flower", "headphones", "crown", "sprout",
+                                                 "propeller", "halo", "viking"};
+static const char *const NECK_IDS[NECK_COUNT] = {"", "bowtie", "bandana", "medal", "necktie", "lei",
+                                                 "bell", "pendant"};
+static const char *const GEAR_IDS[GEAR_COUNT] = {"", "belt", "chainmail", "wingguards", "knight", "cape",
+                                                 "goldarmor"};
+static const char *const PAINT_IDS[PAINT_COUNT] = {"steel", "mint", "sunset", "gold", "cobalt", "rose",
+                                                   "ruby", "moss", "night", "prism"};
+static uint8_t idIndex(const char *const *ids, int count, const char *id) {
+  for (int i = 1; i < count; i++)
+    if (!strcmp(ids[i], id)) return i;
+  return 0;   // none / steel, and ids this firmware doesn't know
+}
 
 struct VoltExtras {
   int stage = 2;                     // growth: 0 Hatchling .. 3 Champion
   uint8_t head = HEAD_NONE, neck = NECK_NONE, paint = PAINT_STEEL;   // what he's wearing
+  uint8_t gear = GEAR_NONE;          // on the body: holiday hats never hide it
   Holiday holiday = HOL_NONE;        // hat, background and (idle screen) a prop beside him
   bool rain = false, snow = false;   // weather falling behind Volt (+ an umbrella in the rain)
   bool fog = false;                  // marine layer drifting past
@@ -712,12 +732,10 @@ static VoltExtras petExtras() {
   e.stage = pet.previewStage >= 0 ? pet.previewStage : pet.stage;
   auto on =[](int s) { return pet.preview[s][0] ? pet.preview[s] : pet.wear[s]; };   // try-ons win
   const char *h = on(SLOT_HEAD), *nk = on(SLOT_NECK), *pt = on(SLOT_PAINT);
-  e.head = !strcmp(h, "flower") ? HEAD_FLOWER : !strcmp(h, "headphones") ? HEAD_PHONES
-           : !strcmp(h, "crown") ? HEAD_CROWN : HEAD_NONE;
-  e.neck = !strcmp(nk, "bowtie") ? NECK_BOWTIE : !strcmp(nk, "bandana") ? NECK_BANDANA
-           : !strcmp(nk, "medal") ? NECK_MEDAL : NECK_NONE;
-  e.paint = !strcmp(pt, "mint") ? PAINT_MINT : !strcmp(pt, "sunset") ? PAINT_SUNSET
-            : !strcmp(pt, "gold") ? PAINT_GOLD : PAINT_STEEL;
+  e.head = idIndex(HEAD_IDS, HEAD_COUNT, h);
+  e.neck = idIndex(NECK_IDS, NECK_COUNT, nk);
+  e.paint = idIndex(PAINT_IDS, PAINT_COUNT, pt);
+  e.gear = idIndex(GEAR_IDS, GEAR_COUNT, on(SLOT_GEAR));
   return e;
 }
 
@@ -781,17 +799,18 @@ static void readPet(JsonDocument &doc) {
     JsonVariant nu = doc["next_unlock"];
     strlcpy(pet.nextUnlock, nu.isNull() ? "" : (nu["name"] | ""), sizeof pet.nextUnlock);
     pet.nextUnlockXp = nu.isNull() ? -1 : (nu["xp"] | -1);
-    for (int s = 0; s < 3; s++) {
+    for (int s = 0; s < SLOT_COUNT; s++) {
       JsonVariant w = doc["wear"][SLOT_NAMES[s]];
       strlcpy(pet.wear[s], w.isNull() ? (s == SLOT_PAINT ? "steel" : "") : (w | ""), sizeof pet.wear[s]);
     }
     pet.itemCount = 0;
     for (JsonObject it : doc["items"].as<JsonArray>()) {
-      if (pet.itemCount >= 12) break;
+      if (pet.itemCount >= (int)(sizeof pet.items / sizeof pet.items[0])) break;
       auto &d = pet.items[pet.itemCount];
       const char *slot = it["slot"] | "";
-      int s = !strcmp(slot, "head") ? SLOT_HEAD : !strcmp(slot, "neck") ? SLOT_NECK : !strcmp(slot, "paint") ? SLOT_PAINT : -1;
-      if (s < 0) continue;
+      int s = 0;
+      while (s < SLOT_COUNT && strcmp(slot, SLOT_NAMES[s])) s++;
+      if (s == SLOT_COUNT) continue;
       strlcpy(d.id, it["id"] | "", sizeof d.id);
       strlcpy(d.name, it["name"] | "", sizeof d.name);
       d.slot = s;
@@ -1344,18 +1363,42 @@ TFT_eSprite *S;
 int OX, OY, SC, DY, SHX;
 uint8_t PAINT = PAINT_STEEL;   // set by draw() from the extras
 
-// Paint jobs: body, shade, belly plate, wing.
-const uint8_t PAINTS[4][4][3] = {
+// Paint jobs: body, shade, belly plate, wing. Prism has no fixed colours: its hue drifts.
+const uint8_t PAINTS[PAINT_COUNT - 1][4][3] = {
     {{139, 147, 167}, {92, 100, 120}, {201, 206, 217}, {74, 82, 102}},     // steel
     {{120, 200, 170}, {70, 150, 125}, {210, 240, 225}, {60, 130, 120}},    // mint
     {{240, 150, 90}, {190, 95, 70}, {255, 215, 170}, {170, 80, 110}},      // sunset
     {{235, 190, 70}, {180, 135, 40}, {255, 235, 160}, {160, 110, 40}},     // gold
+    {{75, 125, 215}, {45, 85, 165}, {195, 215, 245}, {40, 70, 145}},       // cobalt
+    {{245, 150, 190}, {205, 100, 150}, {255, 220, 235}, {180, 90, 150}},   // rose
+    {{205, 60, 75}, {150, 35, 55}, {245, 195, 185}, {120, 40, 65}},        // ruby
+    {{115, 160, 85}, {75, 115, 55}, {210, 230, 175}, {95, 85, 50}},        // moss
+    {{80, 75, 135}, {55, 50, 100}, {175, 170, 220}, {110, 65, 150}},       // night
 };
+uint16_t PAL[4];   // the current paint's four colours, set by setPaint()
 
-uint16_t paintOf(int part) {
-  const uint8_t *c = PAINTS[PAINT][part];
-  return rgb(c[0], c[1], c[2]);
+// h 0..359, s and v 0..1.
+uint16_t hsv(int h, float s, float v) {
+  h = ((h % 360) + 360) % 360;
+  float c = v * s, x = c * (1 - fabsf(fmodf(h / 60.0f, 2) - 1)), m = v - c, r, g, b;
+  if (h < 60) { r = c; g = x; b = 0; } else if (h < 120) { r = x; g = c; b = 0; }
+  else if (h < 180) { r = 0; g = c; b = x; } else if (h < 240) { r = 0; g = x; b = c; }
+  else if (h < 300) { r = x; g = 0; b = c; } else { r = c; g = 0; b = x; }
+  return rgb((uint8_t)((r + m) * 255), (uint8_t)((g + m) * 255), (uint8_t)((b + m) * 255));
 }
+
+void setPaint(uint8_t paint, uint32_t n) {
+  PAINT = paint < PAINT_COUNT ? paint : PAINT_STEEL;
+  if (PAINT == PAINT_PRISM) {   // a full turn of the colour wheel about every 15 s
+    const int h = (int)(n * 3 % 360);
+    PAL[0] = hsv(h, 0.55f, 0.9f); PAL[1] = hsv(h, 0.6f, 0.65f);
+    PAL[2] = hsv(h, 0.2f, 1.0f);  PAL[3] = hsv(h + 90, 0.6f, 0.7f);
+    return;
+  }
+  for (int i = 0; i < 4; i++) { const uint8_t *c = PAINTS[PAINT][i]; PAL[i] = rgb(c[0], c[1], c[2]); }
+}
+
+uint16_t paintOf(int part) { return PAL[part]; }
 
 uint16_t colorOf(char c) {
   switch (c) {
@@ -1717,11 +1760,64 @@ void headItem(uint8_t item, uint32_t n, int t, int antY) {
       if (n % 20 < 3) px(14, 2 + t, rgb(255, 255, 230));
       break;
     }
+    case HEAD_SPROUT: {     // a seedling on top of his head, leaves swaying
+      const uint16_t stem = rgb(90, 170, 80), leaf = rgb(130, 215, 105), leafD = rgb(80, 155, 70);
+      const int sw = n / 6 % 4 == 1 ? 1 : n / 6 % 4 == 3 ? -1 : 0;
+      px(20, 2 + t, stem); px(20, 1 + t, stem);
+      px(18 + sw, -1 + t, leafD); px(18 + sw, 0 + t, leaf); px(19 + sw, 0 + t, leaf);
+      px(21 + sw, 0 + t, leaf); px(22 + sw, 0 + t, leaf); px(22 + sw, -1 + t, leafD);
+      break;
+    }
+    case HEAD_PROPELLER: {  // striped beanie cap, propeller spinning on top
+      const uint16_t panel[3] = {rgb(230, 60, 70), rgb(250, 200, 60), rgb(60, 120, 230)},
+                     stem = rgb(70, 72, 85), blade1 = rgb(250, 200, 60), blade2 = rgb(60, 120, 230);
+      static const int8_t dome[3][2] = {{15, 24}, {13, 26}, {12, 27}};   // rows 3..5
+      for (int x = 15; x <= 24; x++) px(x, 2 + t, ol);
+      for (int i = 0; i < 3; i++) {
+        const int row = 3 + i + t;
+        px(dome[i][0] - 1, row, ol); px(dome[i][1] + 1, row, ol);
+        for (int x = dome[i][0]; x <= dome[i][1]; x++) px(x, row, panel[(x - 12) / 4 % 3]);
+      }
+      px(19, 1 + t, stem); px(20, 1 + t, stem);
+      static const int8_t reach[4] = {6, 3, 0, 3};   // blade half-width: wide, turning, edge-on, turning
+      const int r = reach[n % 4];
+      const bool flip = n % 8 >= 4;                  // the blades swap sides every half turn
+      for (int x = 19 - r; x <= 20 + r; x++) px(x, 0 + t, (x < 20) != flip ? blade1 : blade2);
+      break;
+    }
+    case HEAD_HALO: {       // a gold ring floating above him, bobbing, a glint running round
+      const uint16_t gold = rgb(255, 215, 90), glint = rgb(255, 250, 215);
+      const int hy = (int)(n / 8 % 2) - 1 + t;
+      for (int x = 17; x <= 22; x++) { px(x, hy, gold); px(x, hy + 2, gold); }
+      px(15, hy + 1, gold); px(16, hy + 1, gold); px(23, hy + 1, gold); px(24, hy + 1, gold);
+      px(17 + (int)(n / 2 % 6), hy, glint);
+      break;
+    }
+    case HEAD_VIKING: {     // iron helmet with a riveted band and two curved horns
+      const uint16_t iron = rgb(150, 156, 168), ironD = rgb(105, 110, 122), rivet = rgb(225, 225, 235),
+                     horn = rgb(240, 230, 200), tip = rgb(200, 185, 150);
+      static const int8_t dome[4][2] = {{15, 24}, {13, 26}, {12, 27}, {11, 28}};   // rows 2..5
+      for (int x = 15; x <= 24; x++) px(x, 1 + t, ol);
+      for (int i = 0; i < 4; i++) {
+        const int row = 2 + i + t;
+        px(dome[i][0] - 1, row, ol); px(dome[i][1] + 1, row, ol);
+        for (int x = dome[i][0]; x <= dome[i][1]; x++)
+          px(x, row, i == 3 ? (x % 3 == 1 ? rivet : ironD) : (x == 17 && i < 2 ? rivet : iron));
+      }
+      static const int8_t HORN[6][2] = {{9, 5}, {8, 4}, {8, 3}, {7, 2}, {7, 1}, {8, 0}};
+      for (int i = 0; i < 6; i++) {
+        const uint16_t c = i >= 4 ? tip : horn;
+        px(HORN[i][0], HORN[i][1] + t, c);
+        px(39 - HORN[i][0], HORN[i][1] + t, c);
+      }
+      px(10, 5 + t, horn); px(29, 5 + t, horn);
+      break;
+    }
     default: break;
   }
 }
 
-void neckItem(uint8_t item, int t) {
+void neckItem(uint8_t item, uint32_t n, int t) {
   switch (item) {
     case NECK_BOWTIE: {
       const uint16_t red = rgb(220, 50, 60), knot = rgb(160, 30, 40);
@@ -1747,6 +1843,144 @@ void neckItem(uint8_t item, int t) {
       px(19, 23 + t, rgb(255, 255, 230));
       break;
     }
+    case NECK_TIE: {        // white collar points and a striped tie down the belly plate
+      const uint16_t collar = rgb(240, 240, 245), tie = rgb(50, 80, 170), knot = rgb(35, 55, 120),
+                     stripe = rgb(235, 195, 70);
+      px(16, 19 + t, collar); px(17, 19 + t, collar); px(17, 20 + t, collar);
+      px(22, 19 + t, collar); px(23, 19 + t, collar); px(22, 20 + t, collar);
+      for (int x = 18; x <= 21; x++) px(x, 19 + t, knot);
+      px(19, 20 + t, knot); px(20, 20 + t, knot);
+      static const int8_t blade[6][2] = {{19, 20}, {18, 21}, {18, 21}, {18, 21}, {18, 21}, {19, 20}};
+      for (int i = 0; i < 6; i++)
+        for (int x = blade[i][0]; x <= blade[i][1]; x++) px(x, 21 + i + t, (x + i) % 4 == 0 ? stripe : tie);
+      break;
+    }
+    case NECK_LEI: {        // a garland of flowers drooping across his chest
+      const uint16_t c[4] = {rgb(255, 120, 170), rgb(255, 215, 80), rgb(250, 250, 250), rgb(255, 150, 70)};
+      static const int8_t span[3][4] = {{11, 13, 26, 28}, {13, 15, 24, 26}, {15, 24, 15, 24}};   // rows 19..21
+      for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 2; k++)
+          for (int x = span[i][k * 2]; x <= span[i][k * 2 + 1]; x++) px(x, 19 + i + t, c[(x + i) % 4]);
+      break;
+    }
+    case NECK_BELL: {       // leather collar with studs and a little bell that swings
+      const uint16_t band = rgb(170, 50, 55), bandD = rgb(125, 35, 40), stud = rgb(240, 200, 90),
+                     bell = rgb(245, 200, 70), bellD = rgb(185, 135, 35), shine = rgb(255, 245, 200);
+      for (int x = 11; x <= 28; x++) { px(x, 19 + t, x % 4 == 1 ? stud : band); px(x, 20 + t, bandD); }
+      const int b = n / 4 % 4 == 1 ? 1 : n / 4 % 4 == 3 ? -1 : 0;
+      px(19 + b, 21 + t, bell); px(20 + b, 21 + t, bell);
+      for (int x = 18; x <= 21; x++) { px(x + b, 22 + t, bell); px(x + b, 23 + t, x == 18 || x == 21 ? bellD : bell); }
+      px(18 + b, 22 + t, shine);
+      px(19 + b, 24 + t, colorOf('o')); px(20 + b, 24 + t, colorOf('o'));
+      break;
+    }
+    case NECK_PENDANT: {    // a fine gold chain and a gem that slowly changes colour
+      const uint16_t chain = rgb(240, 200, 90);
+      for (int i = 0; i < 4; i++) { px(15 + i, 19 + i + t, chain); px(24 - i, 19 + i + t, chain); }
+      static const uint8_t GEM[3][3] = {{170, 90, 255}, {70, 220, 240}, {255, 90, 170}};
+      const uint8_t *g = GEM[n / 24 % 3];
+      const uint16_t gem = rgb(g[0], g[1], g[2]), gemD = rgb(g[0] * 2 / 3, g[1] * 2 / 3, g[2] * 2 / 3);
+      px(19, 23 + t, gem); px(20, 23 + t, gem);
+      for (int x = 18; x <= 21; x++) px(x, 24 + t, x == 21 ? gemD : gem);
+      px(19, 25 + t, gemD); px(20, 25 + t, gemD);
+      if (n % 24 < 3) px(19, 23 + t, rgb(255, 255, 255));
+      break;
+    }
+    default: break;
+  }
+}
+
+// ---- body gear ----------------------------------------------------------------
+// Everything from row 21 down is the same in every breath, so gear needs no offset.
+// The cape is drawn before the body (it hangs behind him), the rest after it.
+void cape(uint32_t n) {
+  const uint16_t red = rgb(200, 40, 55), redD = rgb(140, 25, 40), ol = colorOf('o');
+  for (int y = 18; y <= 33; y++) {
+    const int spread = (y - 18) / 2, x0 = 9 - spread, x1 = 30 + spread;
+    for (int x = x0; x <= x1; x++) {
+      const bool hem = y == 33 || (y == 32 && (x + (int)(n / 3)) % 4 == 0);   // a rippling hem
+      if (y == 33 && (x + (int)(n / 3)) % 4 == 0) continue;
+      px(x, y, x == x0 || x == x1 || hem ? ol : (x + (int)(n / 4)) % 5 == 0 ? redD : red);
+    }
+  }
+}
+
+// A breastplate with a lightning-bolt crest, and a pauldron on each shoulder.
+void armor(const uint16_t *metal, uint16_t crest) {   // metal: light, mid, dark
+  const uint16_t ol = colorOf('o');
+  for (int x = 14; x <= 25; x++) { px(x, 21, ol); px(x, 30, ol); }
+  for (int y = 22; y <= 29; y++) {
+    const bool edge = y == 22 || y == 29;
+    const int x0 = edge ? 14 : 13, x1 = edge ? 25 : 26;
+    px(x0 - 1, y, ol); px(x1 + 1, y, ol);
+    for (int x = x0; x <= x1; x++) px(x, y, x >= 24 ? metal[2] : x <= 15 || y == 22 ? metal[0] : metal[1]);
+  }
+  static const char *BOLT[5] = {"..#.", ".#..", "####", "..#.", ".#.."};
+  for (int y = 0; y < 5; y++)
+    for (int x = 0; x < 4; x++)
+      if (BOLT[y][x] == '#') px(18 + x, 23 + y, crest);
+  static const int8_t PAULDRON[4][2] = {{9, 11}, {8, 12}, {8, 12}, {9, 11}};   // rows 20..23
+  for (int side = 0; side < 2; side++)
+    for (int i = 0; i < 4; i++) {
+      const int a = side ? 39 - PAULDRON[i][1] : PAULDRON[i][0], b = side ? 39 - PAULDRON[i][0] : PAULDRON[i][1];
+      px(a - 1, 20 + i, ol); px(b + 1, 20 + i, ol);
+      for (int x = a; x <= b; x++) px(x, 20 + i, i == 2 ? metal[2] : i == 0 ? metal[0] : metal[1]);
+    }
+  for (int x : {9, 10, 11, 28, 29, 30}) { px(x, 19, ol); px(x, 24, ol); }
+}
+
+// rows: the body frame just drawn (wing guards follow the wings wherever they are).
+void gearItem(uint8_t item, uint32_t n, const char *const *rows) {
+  const uint16_t ol = colorOf('o');
+  static const uint16_t STEEL[3] = {rgb(205, 212, 225), rgb(160, 168, 182), rgb(115, 122, 138)};
+  static const uint16_t GOLD[3] = {rgb(255, 225, 120), rgb(235, 185, 60), rgb(180, 130, 35)};
+  auto wingPlates = [&](const uint16_t *metal) {   // banded plates over every wing pixel
+    for (int y = 0; y < VOLT_H; y++)
+      for (int x = 0; x < VOLT_W; x++)
+        if (rows[y][x] == 'w') px(x, y, y % 3 == 0 ? metal[2] : (x + y) % 5 == 0 ? metal[0] : metal[1]);
+  };
+  switch (item) {
+    case GEAR_BELT: {       // a leather tool belt: buckle, pouches, a screwdriver
+      const uint16_t belt = rgb(125, 82, 45), beltD = rgb(88, 56, 30), buckle = rgb(240, 200, 90),
+                     pouch = rgb(155, 108, 62);
+      for (int x = 11; x <= 28; x++) { px(x, 26, belt); px(x, 27, beltD); }
+      for (int y = 25; y <= 28; y++)
+        for (int x = 18; x <= 21; x++) px(x, y, y == 25 || y == 28 || x == 18 || x == 21 ? buckle : beltD);
+      for (int px0 : {12, 24}) {
+        for (int x = px0; x <= px0 + 3; x++) { px(x, 27, ol); px(x, 30, ol); }
+        for (int y = 28; y <= 29; y++) { px(px0, y, ol); px(px0 + 3, y, ol); px(px0 + 1, y, pouch); px(px0 + 2, y, pouch); }
+      }
+      px(14, 25, rgb(230, 60, 70)); px(14, 26, rgb(180, 185, 195));   // screwdriver poking out
+      break;
+    }
+    case GEAR_CHAINMAIL: {  // mail shirt over the body; the amber lights still show through
+      const uint16_t link = rgb(175, 180, 192), linkD = rgb(115, 120, 134);
+      for (int y = 21; y <= 29; y++)
+        for (int x = 11; x <= 28; x++) {
+          const char c = rows[y][x];
+          if (c == 'b' || c == 's' || c == 'l') px(x, y, (x + y % 2) % 2 ? link : linkD);
+        }
+      for (int x = 11; x <= 28; x++) if (rows[29][x] != '.' && rows[29][x] != 'o') px(x, 29, linkD);
+      break;
+    }
+    case GEAR_WINGGUARDS: wingPlates(STEEL); break;
+    case GEAR_KNIGHT: armor(STEEL, colorOf('a')); break;
+    case GEAR_GOLD:         // the full set: gold plate, gold wings, a sparkle now and then
+      wingPlates(GOLD);
+      armor(GOLD, rgb(220, 45, 60));
+      if (n % 30 < 3) px(14, 23, rgb(255, 255, 235));
+      break;
+    case GEAR_CAPE: {       // the cape itself hangs behind him (cape()); here, where it drapes the shoulders
+      const uint16_t red = rgb(200, 40, 55), redD = rgb(140, 25, 40), clasp = rgb(245, 200, 70);
+      for (int side = 0; side < 2; side++)
+        for (int i = 0; i < 3; i++) {
+          const int y = 21 + i, xa = side ? 27 + i : 9, xb = side ? 30 : 12 - i;   // narrowing as it falls
+          px(side ? xa - 1 : xb + 1, y, ol);
+          for (int x = xa; x <= xb; x++) px(x, y, i == 2 ? redD : red);
+        }
+      px(12, 21, clasp); px(27, 21, clasp);
+      break;
+    }
     default: break;
   }
 }
@@ -1755,7 +1989,7 @@ void neckItem(uint8_t item, int t) {
 void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
           int lookX, int lookY, bool blink, const VoltExtras &e) {
   S = &spr; OX = ox; OY = oy; SC = scale;
-  PAINT = e.paint < 4 ? e.paint : PAINT_STEEL;
+  setPaint(e.paint, n);
   const int stage = constrain(e.stage, 0, VOLT_STAGES - 1);
   Pose p = pose(m, n);
   DY = 0; SHX = 0;
@@ -1809,9 +2043,11 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
   DY = p.dy;
   SHX = e.shiver && m != PM_SLEEPY && n % 40 < 8 && (n & 1) ? 1 : 0;   // shivers in bursts
   const char *const *rows = VOLT_BODY[stage][p.b][p.f + 1][p.sw + 1];
+  if (e.gear == GEAR_CAPE) cape(n);
   for (int y = 0; y < VOLT_H; y++)
     for (int x = 0; x < VOLT_W; x++)
       if (rows[y][x] != '.') px(x, y, colorOf(rows[y][x]));
+  if (e.gear) gearItem(e.gear, n, rows);
 
   const uint16_t eye = rgb(94, 230, 255);
   const int w = 4, h = 5;
@@ -1914,7 +2150,7 @@ void draw(TFT_eSprite &spr, int ox, int oy, int scale, PetMood m, uint32_t n,
     px(24, 26 + t, ol); px(25, 26 + t, ol);
   }
   if (wearingHead) headItem(e.head, n, -p.b, stage == 0 ? 3 : 1);
-  if (e.neck) neckItem(e.neck, -p.b);
+  if (e.neck) neckItem(e.neck, n, -p.b);
   if (e.holiday) {
     holidayHat(e.holiday, n, -p.b);
     if (e.holiday == HOL_VALENTINE) {          // blushing all fortnight
@@ -2099,13 +2335,14 @@ static void drawPetButtons(int busy = -1) {
 }
 
 // ---- Style screen: stage, XP, and one row per closet slot with < > arrows ----------
-static const int STYLE_Y[3] = {38, 74, 110};
-static const char *const SLOT_LABELS[3] = {"Head", "Neck", "Paint"};
+// Each row: a small label, then < name > on the line below. Four rows fill y 34..145.
+static const int STYLE_Y[SLOT_COUNT] = {34, 62, 90, 118};
+static const char *const SLOT_LABELS[SLOT_COUNT] = {"Head", "Neck", "Paint", "Gear"};
 static const char *const STAGE_NAMES[4] = {"Hatchling", "Young", "Grown", "Champion"};   // pc/pet.py STAGES
 
 static void styleArrowRect(int slot, bool right, int &x, int &y, int &w, int &h) {
-  w = 26; h = 20;
-  y = STYLE_Y[slot] + 14;
+  w = 26; h = 18;
+  y = STYLE_Y[slot] + 9;
   x = right ? W - 6 - w : 174;
 }
 
@@ -2126,21 +2363,21 @@ static void drawStyleRows() {
   char buf[24];
   tft.setTextColor(C.dim, C.bg8);
   tft.setTextDatum(TR_DATUM);
-  tft.drawString(pet.previewStage >= 0 ? STAGE_NAMES[pet.previewStage] : pet.stageName, W - 8, 4, 2);
-  if (pet.nextStageXp > 0) snprintf(buf, sizeof buf, "%d / %d XP", pet.xp, pet.nextStageXp);
+  tft.drawString(pet.previewStage >= 0 ? STAGE_NAMES[pet.previewStage] : pet.stageName, W - 8, 2, 2);
+  if (pet.nextStageXp > 0) snprintf(buf, sizeof buf, "%d/%d XP", pet.xp, pet.nextStageXp);
   else snprintf(buf, sizeof buf, "%d XP", pet.xp);
-  tft.drawString(buf, W - 8, 20, 2);
+  tft.drawString(buf, W - 8, 17, 2);
   tft.setTextDatum(TL_DATUM);
-  for (int s = 0; s < 3; s++) {
+  for (int s = 0; s < SLOT_COUNT; s++) {
     tft.setTextColor(C.dim, C.bg8);
-    tft.drawString(SLOT_LABELS[s], 174, STYLE_Y[s], 2);
+    tft.drawString(SLOT_LABELS[s], 174, STYLE_Y[s], 1);
     for (int r = 0; r < 2; r++) {
       int x, y, w, h;
       styleArrowRect(s, r, x, y, w, h);
       tft.fillRoundRect(x, y, w, h, 5, C.panel);
       centerText(r ? ">" : "<", x + w / 2, y + 2, 2, C.text, C.panel);
     }
-    centerText(wornName(s), (174 + 26 + W - 32) / 2, STYLE_Y[s] + 16, 2, C.text, C.bg8);
+    centerText(wornName(s), (174 + 26 + W - 32) / 2, STYLE_Y[s] + 10, 2, C.text, C.bg8);
   }
 }
 
@@ -2159,10 +2396,10 @@ static void cycleStagePreview() {
 // Step a slot to the next/previous item. Unlocked ones (and none / steel) are put on
 // and saved on the PC; locked ones are only tried on here, with when they unlock.
 static void cycleWear(int slot, int dir) {
-  int opts[10];      // indexes into pet.items; -1 = none / steel
+  int opts[16];      // indexes into pet.items; -1 = none / steel
   int cnt = 0;
   opts[cnt++] = -1;
-  for (int i = 0; i < pet.itemCount && cnt < 10; i++)
+  for (int i = 0; i < pet.itemCount && cnt < 16; i++)
     if (pet.items[i].slot == slot) opts[cnt++] = i;
   const char *cur = pet.preview[slot][0] ? pet.preview[slot] : pet.wear[slot];
   int idx = 0;
@@ -2793,11 +3030,11 @@ static void handleTap(int x, int y) {
       drawPetPanel();
       return;
     }
-    for (int s = 0; s < 3; s++)
+    for (int s = 0; s < SLOT_COUNT; s++)
       for (int r = 0; r < 2; r++) {
         int bx, by, bw, bh;
         styleArrowRect(s, r, bx, by, bw, bh);
-        if (x >= bx - 4 && x < bx + bw + 4 && y >= by - 4 && y < by + bh + 4) {   // a little slack for fingers
+        if (x >= bx - 4 && x < bx + bw + 4 && y >= by - 4 && y < by + bh + 4) {   // slack for fingers; rows stay 2 px apart
           strlcpy(pet.msg, "...", sizeof pet.msg);
           pet.msgUntil = millis() + 3000;
           drawPetPanel();

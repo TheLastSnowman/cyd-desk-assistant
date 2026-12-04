@@ -170,6 +170,8 @@ def test_wear_and_growth_view():
     assert s["wear"]["neck"] is None
     s, msg = P.wear(full(xp=300), "paint", "gold")
     assert s["wear"]["paint"] == "gold" and msg == "Gold paint on!"
+    s, msg = P.wear(s, "gear", "knight")
+    assert s["wear"]["gear"] == "knight" and msg == "Volt is wearing the knight armor"
     s, msg = P.wear(s, "paint", "steel")
     assert s["wear"]["paint"] == "steel"
     for bad in [("hat", "crown"), ("head", "bowtie"), ("head", "nope")]:
@@ -180,9 +182,11 @@ def test_wear_and_growth_view():
             pass
     v = P.growth_view(full(xp=47))
     assert (v["xp"], v["stage"], v["stage_name"], v["next_stage_xp"]) == (47, 1, "Young", 60)
-    assert v["next_unlock"] == {"name": "Sunset paint", "xp": 80}
-    assert v["wear"] == {"head": None, "neck": None, "paint": "steel"}
-    assert [i["id"] for i in v["items"] if i["unlocked"]] == ["flower", "bowtie", "mint", "headphones", "bandana"]
+    assert v["next_unlock"] == {"name": "Rose paint", "xp": 55}
+    assert v["wear"] == {"head": None, "neck": None, "paint": "steel", "gear": None}
+    assert [i["id"] for i in v["items"] if i["unlocked"]] == ["flower", "bowtie", "cobalt", "mint", "sprout", "headphones", "belt", "necktie", "bandana"]
+    assert all(len(name) <= 12 for _, _, name, _ in P.ITEMS)               # fits the Style row
+    assert [need for *_, need in P.ITEMS] == sorted(need for *_, need in P.ITEMS)
     top = P.growth_view(full(xp=999))
     assert top["next_stage_xp"] is None and top["next_unlock"] is None
 

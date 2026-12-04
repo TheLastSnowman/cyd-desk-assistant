@@ -17,7 +17,7 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
     GET  /api/pet             -> {"ok", "name", "mood", "note", "battery", "fun", "rest", "age_days"}
     POST /api/pet/<action>    -> the same plus "message"; action is charge | play | pet,
                                  and play may add ?score=N (sparks caught in the mini-game)
-    POST /api/pet/wear/<slot>/<item>  slot head | neck | paint; item an unlocked id, or "none"
+    POST /api/pet/wear/<slot>/<item>  slot head | neck | paint | gear; item an unlocked id, or "none"
                                  /api/pet also carries xp, stage, stage_name, next_stage_xp,
                                  next_unlock, wear and the items list (see pet.ITEMS)
                                  Volt the desk pet; see pet.py. "pet": false in the config
@@ -486,7 +486,7 @@ def make_handler(desk, token, pet=None):
             self._send(404, {"ok": False, "message": "not found"})
 
         def do_POST(self):
-            m = re.fullmatch(r"/api/pet/wear/(head|neck|paint)/([a-z]{1,16})", self.path)
+            m = re.fullmatch(r"/api/pet/wear/(head|neck|paint|gear)/([a-z]{1,16})", self.path)
             if m:
                 if self._authorized():
                     try:
