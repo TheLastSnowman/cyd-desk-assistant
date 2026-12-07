@@ -127,7 +127,7 @@ def tidy(text, limit=MAX_ANSWER):
 
 def stream_chat(url, model, messages, keep_alive, timeout=120):
     """Yield the answer's text in pieces as Ollama writes it."""
-    body = json.dumps({"model": model, "messages": messages, "stream": True,
+    body = json.dumps({"model": model, "messages": messages, "stream": True, "think": False,
                        "keep_alive": keep_alive}).encode()
     req = urllib.request.Request(url.rstrip("/") + "/api/chat", body,
                                  {"Content-Type": "application/json"})
@@ -162,7 +162,7 @@ class Talk:
     def __init__(self, token, cfg=None, sender=None, chat=stream_chat, clock=time.time):
         cfg = cfg if isinstance(cfg, dict) else {}
         self.token = token
-        self.model = cfg.get("model", "gemma3:12b")
+        self.model = cfg.get("model", "gemma4:12b")
         self.ollama = cfg.get("ollama", "http://127.0.0.1:11434")
         self.keep_alive = cfg.get("keep_alive", "30m")
         self.ui_port = cfg.get("ui_port", UI_PORT)

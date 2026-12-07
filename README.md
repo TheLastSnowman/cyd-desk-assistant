@@ -151,11 +151,11 @@ Optional, in `desk_config.json`:
 - `words`: names Whisper should expect, so it spells them right ("Volt" is always included).
 - `port`: the voice link's TCP port (8767). `"voice": false` turns the link off.
 
-`pc/talk.py` answers. It sends the question, with the last few exchanges (up to five minutes old) so follow-ups work, to a local model in [Ollama](https://ollama.com) and streams the answer to the display. The display shows "Listening..." when it hears "Hey Volt", then your question and the answer as it comes in, and goes back to what it was showing 30 seconds after the answer (or at a tap). The listener sends these as signed UDP messages to port 8768, to the address the display last called from (broadcast until it has called). The model loads as soon as "Hey Volt" is heard, so it's usually ready by the time you finish asking; with `gemma3:12b` a warm answer takes about a second.
+`pc/talk.py` answers. It sends the question, with the last few exchanges (up to five minutes old) so follow-ups work, to a local model in [Ollama](https://ollama.com) and streams the answer to the display. The display shows "Listening..." when it hears "Hey Volt", then your question and the answer as it comes in, and goes back to what it was showing 30 seconds after the answer (or at a tap). The listener sends these as signed UDP messages to port 8768, to the address the display last called from (broadcast until it has called). The model loads as soon as "Hey Volt" is heard, so it's usually ready by the time you finish asking; with `gemma4:12b` a warm answer takes under a second.
 
 More keys in the same `"voice"` object:
 
-- `model`: the Ollama model (default `gemma3:12b`). It's told it's Volt and to keep answers to a few sentences.
+- `model`: the Ollama model (default `gemma4:12b`: it fits in 8 GB of VRAM, followed the short-answer rules best of the models tried, and can see images, for the camera). It's told it's Volt and to keep answers to a few sentences. Thinking is turned off (`"think": false`), since it only delays a short answer.
 - `ollama`: Ollama's address (default `http://127.0.0.1:11434`).
 - `keep_alive`: how long Ollama keeps the model loaded after an answer (default `30m`).
 - `ui_port`: the display's UDP port for answers (8768; change `TALK_UI_PORT` in `firmware/include/config.h` to match).
