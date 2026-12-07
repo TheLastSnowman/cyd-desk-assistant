@@ -109,6 +109,19 @@ curl.exe -X POST -H "X-Token: <your token>" "http://127.0.0.1:8765/api/busy?seco
 
 `seconds` is 0-3600 (default 120; send it again to extend, 0 to stop), and `note` is up to 40 plain characters. A long job can call it at the start with a generous time and again with `seconds=0` when it's done.
 
+**Claude Code.** `pc/claude_busy.py` makes Volt work ("Claude is thinking") while [Claude Code](https://claude.com/claude-code) works on a prompt. Add it to the `hooks` in your `~/.claude/settings.json`, with your own path to the script:
+
+```json
+"hooks": {
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python \"C:/path/to/pc/claude_busy.py\" start", "timeout": 5, "async": true}]}],
+  "Stop":             [{"hooks": [{"type": "command", "command": "python \"C:/path/to/pc/claude_busy.py\" stop",  "timeout": 5, "async": true}]}],
+  "StopFailure":      [{"hooks": [{"type": "command", "command": "python \"C:/path/to/pc/claude_busy.py\" stop",  "timeout": 5, "async": true}]}],
+  "Interrupt":        [{"hooks": [{"type": "command", "command": "python \"C:/path/to/pc/claude_busy.py\" stop",  "timeout": 5, "async": true}]}]
+}
+```
+
+It reads the token from `desk_config.json`, keeps track of which sessions are still working (so Volt keeps working until the last one finishes), and gives up on a session that hasn't finished after 30 minutes. If the listener isn't running, it does nothing and never holds Claude Code up.
+
 ### Radar
 
 `pc/radar.py` puts [RainViewer](https://www.rainviewer.com/api.html) radar over an [OpenStreetMap](https://www.openstreetmap.org/copyright) base map, darkened to match the display, and serves 320x178 JPEGs of about 7 KB. Both credits are on the picture.
