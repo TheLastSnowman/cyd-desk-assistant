@@ -14,5 +14,5 @@ xiao/managed_components/
 xiao/sdkconfig
 xiao/sdkconfig.old
 xiao/main/secrets.h
-xiao/build_log.txt
+xiao/*_log.txt
 xiao/flash_log.txt

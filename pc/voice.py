@@ -19,8 +19,11 @@ Then frames both ways: one type byte, a 4-byte big-endian payload length, the pa
                 E  the utterance ended, JSON {"reason": "silence" | "limit" | "nothing"}
                 I  a photo: the request's id (4 bytes, big-endian), then a JPEG; just
                    the id if there is no camera or the shot failed
+                F  a presence check, every few seconds: JSON {"faces": n, "score": best,
+                   "people": n, "pscore": best, "ms": t} (the frame itself stays on the XIAO)
     PC -> XIAO  T  text, JSON {"kind": "heard" | "error", "text": ...}
-                P  take a photo, JSON {"id": n}
+                P  take a photo, JSON {"id": n}; with "view": "face", send the image the
+                   face detector runs on instead (debugging presence)
     both        K  keepalive, empty; each side sends one every KEEPALIVE seconds
 
 Audio starts a moment before the wake phrase was recognised, so the first words of the
@@ -45,7 +48,7 @@ KEEPALIVE = 15                 # seconds between keepalives; the link drops afte
 MAX_FRAME = 512 * 1024         # a camera frame fits; anything bigger is a broken stream
 MAX_UTTERANCE_S = 30           # audio beyond this is dropped (the XIAO stops at 15)
 RATE = 16000
-FRAME_TYPES = set(b"HSAEKTI")
+FRAME_TYPES = set(b"HSAEKTIF")
 PHOTO_TIMEOUT = 5              # seconds to wait for the camera
 
 # Whisper hears "Hey Volt" as all of these and more.
@@ -184,6 +187,7 @@ class VoiceHub:
         self.on_listen = None            # "Hey Volt" heard; audio is coming
         self.on_idle = None              # woke, but nothing worth answering was said
         self.on_error = None             # called with a message for the display
+        self.on_faces = None             # called with the 'F' frame's dict after each presence check
         self.connected = None            # address of the XIAO, or None
         self.last = None                 # {"text", "at", "audio_s", "stt_s"} of the last prompt
         self._send = None
@@ -239,14 +243,15 @@ class VoiceHub:
             self._call(self.on_idle)
         return text
 
-    def snapshot(self, timeout=PHOTO_TIMEOUT):
+    def snapshot(self, timeout=PHOTO_TIMEOUT, view=None):
         """A photo from the XIAO's camera: JPEG bytes, or None if no XIAO is connected,
-        it has no camera, or the photo didn't arrive in time."""
+        it has no camera, or the photo didn't arrive in time. view="face": instead, the
+        image its face detector runs on (upright already), to debug presence."""
         with self._photo_ready:
             self._photo_id = self._photo_id % 0xFFFFFFFF + 1
             want = self._photo_id
         t = time.monotonic()
-        if not self.send("P", {"id": want}):
+        if not self.send("P", {"id": want, "view": view} if view else {"id": want}):
             return None
         with self._photo_ready:
             got = self._photo_ready.wait_for(
@@ -254,7 +259,9 @@ class VoiceHub:
             jpeg = self._photo[1] if got else None
         log.info("voice: photo %d: %s in %.2fs", want,
                  f"{len(jpeg)} bytes" if jpeg else "none", time.monotonic() - t)
-        return rotate_jpeg(jpeg, self.rotate) if jpeg else None
+        if not jpeg:
+            return None
+        return jpeg if view == "face" else rotate_jpeg(jpeg, self.rotate)
 
     def photo(self, payload):
         """An 'I' frame arrived: wake whoever asked for it."""
@@ -327,6 +334,7 @@ def make_voice_handler(token, hub):
             log.info("voice: XIAO connected from %s", who)
             sock.settimeout(KEEPALIVE)
             reader, utt, quiet, last_ka = FrameReader(), None, 0, time.monotonic()
+            seen_faces = None
             try:
                 while True:
                     if time.monotonic() - last_ka >= KEEPALIVE:
@@ -352,6 +360,16 @@ def make_voice_handler(token, hub):
                             hub.listening()
                         elif kind == "I":
                             hub.photo(payload)
+                        elif kind == "F":
+                            info = parse_json(payload)
+                            if isinstance(info.get("faces"), int):
+                                now_seen = (info["faces"], info.get("people"))
+                                if now_seen != seen_faces:
+                                    log.info("voice: faces %d (%.2f), people %s (%.2f) [%s ms]",
+                                             info["faces"], info.get("score", 0), info.get("people"),
+                                             info.get("pscore", 0), info.get("ms"))
+                                    seen_faces = now_seen
+                                hub._call(hub.on_faces, info)
                         elif kind == "A" and utt is not None:
                             utt.add(payload)
                         elif kind == "E" and utt is not None:

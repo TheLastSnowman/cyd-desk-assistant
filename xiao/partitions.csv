@@ -1,6 +1,7 @@
 # Name,   Type, SubType, Offset,   Size
 nvs,      data, nvs,     0x9000,   0x6000
 phy_init, data, phy,     0xf000,   0x1000
-factory,  app,  factory, 0x10000,  0x300000
-# ESP-SR's speech models (MultiNet7 English, VADNet), written by "idf.py flash"
-model,    data, spiffs,  0x310000, 0x4F0000
+# The app is ~3.5 MB: esp-dl (the face detector's runtime) alone is ~1 MB of it.
+factory,  app,  factory, 0x10000,  0x4F0000
+# ESP-SR's speech models (MultiNet7 English, VADNet: ~3.05 MB), written by "idf.py flash"
+model,    data, spiffs,  0x500000, 0x300000

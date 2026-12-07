@@ -203,7 +203,9 @@ static void on_frame(char type, const unsigned char *p, size_t len) {
     if (type == 'P') {          // the PC wants a photo
         cJSON *j = cJSON_ParseWithLength((const char *)p, len);
         cJSON *id = cJSON_GetObjectItem(j, "id");
-        camera_request(cJSON_IsNumber(id) ? (uint32_t)id->valuedouble : 0);
+        cJSON *view = cJSON_GetObjectItem(j, "view");
+        bool face = cJSON_IsString(view) && !strcmp(view->valuestring, "face");
+        camera_request(cJSON_IsNumber(id) ? (uint32_t)id->valuedouble : 0, face);
         cJSON_Delete(j);
         return;
     }

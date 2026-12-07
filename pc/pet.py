@@ -15,8 +15,11 @@ The mood the display shows is picked here, highest priority first:
     gaming   you're playing a game (Volt plays too, even past bedtime)
     working  LangChat is busy on a task (Volt types at his computer)
     sleepy   night
+    happy    you just came back to the desk (presence.py, the XIAO's camera)
+    sleepy   you're away from the desk: Volt naps until you're back
     hungry   battery is low
     happy    cared for in the last few seconds, or something it cares about just turned on
+    idle     you've been sitting a long time: the note suggests a break
     nervous  a Claude usage limit is at 80% or more
     sad      fun is low
     happy    every need is comfortably high
@@ -27,6 +30,8 @@ import json
 import os
 import time
 from pathlib import Path
+
+from presence import BREAK_AFTER, duration
 
 NEEDS = ("battery", "fun")
 
@@ -230,10 +235,12 @@ def act(state, action, now, score=None, day=""):
     return s, news or msg
 
 
-def mood(state, now, hour, events=(), usage_pct=None, night=(22, 7), work=None, game=None):
+def mood(state, now, hour, events=(), usage_pct=None, night=(22, 7), work=None, game=None,
+         presence=None):
     """(mood, note) for the display. events: [(at, text, turned_on)] newest last.
     work: a note while LangChat is busy (Volt works at his computer), else None.
-    game: the name of the game you're playing, else None."""
+    game: the name of the game you're playing, else None.
+    presence: presence.Presence.view(), or None without a camera."""
     if game:
         return "gaming", f"Playing {game} with you"
     if work:
@@ -241,12 +248,23 @@ def mood(state, now, hour, events=(), usage_pct=None, night=(22, 7), work=None, 
     recent = [e for e in events if now - e[0] < EVENT_SECONDS]
     if is_night(hour, night):
         return "sleepy", "Volt is asleep"
+    pres = presence if isinstance(presence, dict) else {}
+    here = pres.get("state") == "present"
+    arrived = pres.get("arrived_at")
+    if here and arrived is not None and now - arrived < EVENT_SECONDS:
+        away = pres.get("away_for")
+        return "happy", f"Welcome back! Away {duration(away)}" if away else "Hi! Good to see you"
+    if pres.get("state") == "away":
+        away = pres.get("away_s")
+        return "sleepy", "Napping till you're back" + (f" ({duration(away)})" if away else "")
     if state["battery"] < LOW:
         return "hungry", "Battery low: tap Charge"
     if now - state.get("last_care", 0) < HAPPY_SECONDS:
         return "happy", ""
     if recent and recent[-1][2]:
         return "happy", recent[-1][1]
+    if here and pres.get("sitting_s", 0) >= pres.get("break_after", BREAK_AFTER):
+        return "idle", f"You've sat {duration(pres['sitting_s'])}: stretch break?"
     if usage_pct is not None and usage_pct >= NERVOUS_PCT:
         return "nervous", f"Claude usage at {usage_pct}%"
     if state["fun"] < LOW:
@@ -302,7 +320,7 @@ class Pet:
                 self.events.append((now, text, st == "on"))
         self.events = self.events[-5:]
 
-    def view(self, usage_pct=None, message="", work=None, game=None):
+    def view(self, usage_pct=None, message="", work=None, game=None, presence=None):
         now = self.clock()
         self.state = decay(self.state, now, self.night, self.localtime)
         if game and self.gamed_at is not None:
@@ -312,7 +330,7 @@ class Pet:
         self.gamed_at = now if game else None
         self._save()
         m, note = mood(self.state, now, self.localtime(now).tm_hour, self.events, usage_pct,
-                       self.night, work, game)
+                       self.night, work, game, presence)
         out = {"ok": True, "name": self.name, "mood": m, "note": note,
                "age_days": int((now - self.state["born"]) // 86400)}
         out.update({k: round(self.state[k]) for k in NEEDS})
@@ -321,13 +339,13 @@ class Pet:
             out["message"] = message
         return out
 
-    def act(self, action, usage_pct=None, score=None, work=None, game=None):
+    def act(self, action, usage_pct=None, score=None, work=None, game=None, presence=None):
         now = self.clock()
         self.state = decay(self.state, now, self.night, self.localtime)
         day = time.strftime("%Y-%m-%d", self.localtime(now))
         self.state, msg = act(self.state, action, now, score, day)
-        return self.view(usage_pct, msg, work, game)
+        return self.view(usage_pct, msg, work, game, presence)
 
-    def wear(self, slot, item, usage_pct=None, work=None, game=None):
+    def wear(self, slot, item, usage_pct=None, work=None, game=None, presence=None):
         self.state, msg = wear(self.state, slot, item)
-        return self.view(usage_pct, msg, work, game)
+        return self.view(usage_pct, msg, work, game, presence)

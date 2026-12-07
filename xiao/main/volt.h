@@ -22,4 +22,17 @@ void audio_start(void);
 
 // The camera (camera.c): a photo for the PC when it asks (a 'P' frame), sent as an 'I' frame.
 void camera_start(void);
-void camera_request(uint32_t id);
+// face_view: send the image the face detector last ran on instead (to debug presence).
+void camera_request(uint32_t id, bool face_view);
+
+// Faces in a JPEG frame, -1 if it couldn't be checked; best = the top score. Also people
+// (whichever way they face) and their top score (face.cpp).
+#ifdef __cplusplus
+extern "C" {
+#endif
+int face_count(const uint8_t *jpeg, size_t len, float *best, int *people, float *pbest);
+// That image (upright, half size) as a JPEG the caller frees with heap_caps_free; 0 if none.
+size_t face_view_jpeg(uint8_t **out);
+#ifdef __cplusplus
+}
+#endif

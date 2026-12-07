@@ -7,7 +7,8 @@ sent anywhere until it hears the phrase, and nothing leaves your network.
 
 Status: working end to end. The PC answers with a local model in Ollama and the answer
 shows on the display (`pc/talk.py`). The camera takes a photo when the model needs one
-("what am I holding?"). Next: noticing when you're at the desk.
+("what am I holding?"), and between photos it checks whether you're at the desk (face and
+person detectors, on the board; see Presence in the main README).
 
 ## How it works
 
@@ -29,6 +30,14 @@ shows on the display (`pc/talk.py`). The camera takes a photo when the model nee
   idle otherwise. The sensor's picture comes out mirrored, which `HMIRROR` undoes; the
   PC turns it upright (`camera_rotate`, see the main README).
 
+- **Presence:** every 2 s (`PRESENCE_EVERY_MS`) the camera task decodes a frame, turns it
+  upright and halves it (`main/face.cpp`, `ROTATE_CW`), and runs Espressif's
+  `human_face_detect` and `pedestrian_detect` on it: about 0.35 s for both. Only the counts
+  and best scores go to the PC (an `F` frame). esp-dl compiles only the operators that
+  components list, and these two models list none, so `main/face.compile_req.yml` does it
+  for them (without it: "Do not support Concat" and a crash). esp-dl makes the app ~3.9 MB,
+  which is why the app partition is 4.9 MB and the speech models' 3 MB.
+
 ## Build and flash
 
 Needs [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/get-started/)
@@ -48,7 +57,8 @@ idf.py -p COM5 flash monitor
 ```
 
 Use your XIAO's port in place of `COM5`. The first build downloads ESP-SR and takes a few
-minutes. `flash` writes the app and the speech models.
+minutes. `flash` writes the app and the speech models. Updating a board flashed before presence was
+added needs `flash` once (not `app-flash`): the partition layout changed.
 
 **Unplug the display's cable from the XIAO while its USB is connected**, so the CYD's
 5 V and the USB's 5 V never meet. Once it is in the case it is powered from the CYD.

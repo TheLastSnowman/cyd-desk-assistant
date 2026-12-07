@@ -105,6 +105,26 @@ def test_mood_priorities():
     assert P.mood(full(fun=50.0), NOON, 12, events=old) == ("idle", "")
 
 
+def test_mood_presence():
+    mood = lambda s=None, hour=12, **pres: P.mood(s or full(fun=50.0), NOON, hour, presence=pres)
+    back = dict(state="present", arrived_at=NOON - 10, sitting_s=10)
+    assert mood(**back, away_for=42 * 60) == ("happy", "Welcome back! Away 42 min")
+    assert mood(**back, away_for=None) == ("happy", "Hi! Good to see you")   # first sighting
+    assert mood(state="present", arrived_at=NOON - 600, sitting_s=600)[0] == "idle"   # greeting over
+    assert mood(state="away", away_s=1500) == ("sleepy", "Napping till you're back (25 min)")
+    assert mood(state="away", away_s=None) == ("sleepy", "Napping till you're back")
+    assert mood(full(battery=5.0), state="away", away_s=60)[0] == "sleepy"   # napping beats hungry
+    assert mood(hour=23, state="present", arrived_at=NOON - 10, sitting_s=10) == ("sleepy", "Volt is asleep")
+    long = dict(state="present", arrived_at=NOON - 4000, sitting_s=3900, break_after=3600)
+    assert mood(**long) == ("idle", "You've sat 1 h 5 min: stretch break?")
+    assert mood(full(battery=5.0), **long)[0] == "hungry"                    # needs come first
+    assert mood(**dict(long, break_after=7200)) == ("idle", "")
+    assert mood(state="unknown")[0] == "idle"                                # no camera: as before
+    assert P.mood(full(fun=50.0), NOON, 12, presence=None)[0] == "idle"
+    w = "LangChat is using web_search"
+    assert P.mood(full(), NOON, 12, work=w, presence={"state": "away"})[0] == "working"
+
+
 def test_pet_watch_reports_changes_only():
     with tempfile.TemporaryDirectory() as d:
         clock = [NOON]

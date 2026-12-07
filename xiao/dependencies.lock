@@ -118,6 +118,28 @@ dependencies:
     - esp32c61
     - esp32h4
     version: 1.0.2
+  espressif/human_face_detect:
+    component_hash: 0b2d938ce60c629eedeff0b5888eb1145633430475047ea84bf87c160cc2ca6e
+    dependencies:
+    - name: espressif/esp-dl
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~3.3.13
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.5.1
+  espressif/pedestrian_detect:
+    component_hash: 882a6986cb5e7e9bb8e87861fb42379a7eeb2f4a4a78104c6a78f42a6cb35fb4
+    dependencies:
+    - name: espressif/esp-dl
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~3.3.0
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.3.2
   idf:
     source:
       type: idf
@@ -125,7 +147,9 @@ dependencies:
 direct_dependencies:
 - espressif/esp-sr
 - espressif/esp32-camera
+- espressif/human_face_detect
+- espressif/pedestrian_detect
 - idf
-manifest_hash: 2e9cc7a1867fcb0e4fc3dfeea5c8c1ec5b0543eb128a7ede28833514aa54522e
+manifest_hash: 1a94bb1c89f6c2465a6159122f62b99c187b32e03a6e43d616a18558c79f1570
 target: esp32s3
 version: 2.0.0

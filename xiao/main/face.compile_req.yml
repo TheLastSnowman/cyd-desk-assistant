@@ -1,0 +1,55 @@
+# Ops and Conv kernels the face and person detectors (human_face_detect MSR+MNP s8,
+# pedestrian_detect pico s8) need from esp-dl.
+# esp-dl compiles only what components list (ESP-SR lists its own; human_face_detect 0.5.1
+# lists nothing), so without this the model fails to load ("Do not support Concat").
+# Ops: read from the .espdl files. Kernels: every 8-bit one for the S3 (and its C fallbacks),
+# rather than guessing the shapes the models use.
+kernel_abi: 1
+
+ops:
+  - Concat
+  - Conv
+  - GlobalAveragePool
+  - Mul
+  - PRelu
+  - Relu
+  - Resize
+  - Sigmoid
+
+kernels:
+  - dl_c_s8_conv2d_11cn
+  - dl_c_s8_conv2d_33cn
+  - dl_c_s8_conv2d_hwcn
+  - dl_c_s8_depthwise_conv2d_33c1
+  - dl_c_s8_depthwise_conv2d_hwc1
+  - dl_c_s8_dw_tail_bias_per_ch_prelu
+  - dl_c_s8_tail_bias_linear
+  - dl_c_s8_tail_bias_per_ch_leakyrelu
+  - dl_c_s8_tail_bias_per_ch_linear
+  - dl_c_s8_tail_bias_per_ch_prelu
+  - dl_c_s8_tail_bias_per_ch_relu
+  - dl_c_s8_tail_bias_relu
+  - dl_c_s8_tail_leakyrelu
+  - dl_c_s8_tail_linear
+  - dl_c_s8_tail_prelu
+  - dl_c_s8_tail_relu
+  - dl_tie728_s8_conv2d_11cn
+  - dl_tie728_s8_conv2d_11cn_prelu
+  - dl_tie728_s8_conv2d_11cn_relu
+  - dl_tie728_s8_conv2d_33cn
+  - dl_tie728_s8_conv2d_33cn_prelu
+  - dl_tie728_s8_conv2d_33cn_relu
+  - dl_tie728_s8_conv2d_hwcn
+  - dl_tie728_s8_conv2d_hwcn_prelu
+  - dl_tie728_s8_conv2d_hwcn_relu
+  - dl_tie728_s8_depthwise_conv2d_33c1
+  - dl_tie728_s8_depthwise_conv2d_33c1_prelu
+  - dl_tie728_s8_depthwise_conv2d_33c1_relu
+  - dl_tie728_s8_depthwise_conv2d_hwc1
+  - dl_tie728_s8_depthwise_conv2d_hwc1_prelu
+  - dl_tie728_s8_depthwise_conv2d_hwc1_relu
+  - dl_tie728_s8_unaligned_conv2d_11cn
+  - dl_tie728_s8_unaligned_conv2d_33cn
+  - dl_tie728_s8_unaligned_conv2d_hwcn
+  - dl_tie728_s8_unaligned_depthwise_conv2d_33c1
+  - dl_tie728_s8_unaligned_depthwise_conv2d_hwc1

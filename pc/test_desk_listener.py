@@ -64,6 +64,14 @@ def test_config_errors():
     expect_error(cfg(buttons=[{"id": "a", "label": "x", "run": []}]), "run")
     expect_error(cfg(buttons=[{"id": "a", "label": "x", "on": ["a"], "status": {"service": "s"}}]), "off")
     expect_error(cfg(buttons=[{"id": "a", "label": "x", "on": ["a"], "off": ["b"], "status": {}}]), "status")
+    expect_error(cfg(voice="on"), '"voice"')
+    expect_error(cfg(presence=[1]), '"presence"')
+
+
+def test_config_passes_module_sections():
+    c = load(cfg(voice={"model": "m", "camera_rotate": 0}, radar=False))
+    assert c["voice"] == {"model": "m", "camera_rotate": 0}     # was dropped, so ignored
+    assert c["radar"] is False and c["presence"] == {}
 
 
 def test_expand():

@@ -35,11 +35,13 @@ static const char *TAG = "camera";
 #define FRAME_SIZE   FRAMESIZE_VGA   // 640x480: plenty for the model, ~30-60 KB as JPEG
 #define JPEG_QUALITY 12              // 0-63, lower is better and bigger
 #define HMIRROR      1               // the Sense's OV5640 comes out mirrored; this turns it back
+#define PRESENCE_EVERY_MS 2000    // how often to look for a face between photos
 #define SEND_TRIES   50              // x 20 ms: wait for room in the link's buffer
 
 static bool s_ok;
 static TaskHandle_t s_task;
 static volatile uint32_t s_want_id;
+static volatile bool s_want_face;   // send what the face detector saw, not the photo
 
 static void send_photo(uint32_t id, const void *jpeg, size_t len) {
     static unsigned char *buf;
@@ -63,9 +65,32 @@ static void send_photo(uint32_t id, const void *jpeg, size_t len) {
     ESP_LOGW(TAG, "couldn't send photo %lu (%u bytes)", (unsigned long)id, (unsigned)len);
 }
 
+// Between photos: is anyone there? (face.cpp) Only the count goes to the PC, as an 'F'
+// frame {"faces": n, "score": best, "ms": time taken}; the PC decides what it means.
+static void presence_check(void) {
+    if (!s_ok || !link_up()) return;
+    int64_t t = esp_timer_get_time();
+    camera_fb_t *fb = esp_camera_fb_get();   // stale since the last check: drop it
+    if (fb) esp_camera_fb_return(fb);
+    fb = esp_camera_fb_get();
+    if (!fb) return;
+    float best, pbest;
+    int people;
+    int n = face_count(fb->buf, fb->len, &best, &people, &pbest);
+    esp_camera_fb_return(fb);
+    if (n < 0) return;
+    char msg[96];
+    snprintf(msg, sizeof msg, "{\"faces\":%d,\"score\":%.2f,\"people\":%d,\"pscore\":%.2f,\"ms\":%d}",
+             n, best, people, pbest, (int)((esp_timer_get_time() - t) / 1000));
+    link_send_json('F', msg);
+}
+
 static void camera_task(void *arg) {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(PRESENCE_EVERY_MS))) {
+            presence_check();
+            continue;
+        }
         uint32_t id = s_want_id;
         if (!s_ok) {
             send_photo(id, NULL, 0);
@@ -80,6 +105,19 @@ static void camera_task(void *arg) {
             send_photo(id, NULL, 0);
             continue;
         }
+        if (s_want_face) {                       // debugging presence: the detector's view
+            float best, pbest;
+            int people;
+            int n = face_count(fb->buf, fb->len, &best, &people, &pbest);
+            esp_camera_fb_return(fb);
+            uint8_t *jpeg = NULL;
+            size_t len = face_view_jpeg(&jpeg);
+            ESP_LOGI(TAG, "face view %lu: %d faces (%.2f), %d people (%.2f), %u bytes",
+                     (unsigned long)id, n, best, people, pbest, (unsigned)len);
+            send_photo(id, jpeg, len);
+            heap_caps_free(jpeg);
+            continue;
+        }
         ESP_LOGI(TAG, "photo %lu: %ux%u, %u bytes in %lld ms", (unsigned long)id, fb->width,
                  fb->height, (unsigned)fb->len, (esp_timer_get_time() - t) / 1000);
         send_photo(id, fb->buf, fb->len);
@@ -87,8 +125,9 @@ static void camera_task(void *arg) {
     }
 }
 
-void camera_request(uint32_t id) {
+void camera_request(uint32_t id, bool face_view) {
     s_want_id = id;
+    s_want_face = face_view;
     if (s_task) xTaskNotifyGive(s_task);
 }
 

@@ -163,6 +163,23 @@ More keys in the same `"voice"` object:
 
 **The camera.** While a XIAO is connected, the model is given a `look` tool: when a question needs to see something (you, what you're holding or showing, the desk), it asks for a photo, the XIAO takes one right then, and the model answers from it; the display shows "Looking..." meanwhile. Other questions don't take a photo. A photo goes only to the model: it isn't saved, and it isn't kept for later questions. Photo answers are made from the photo and question alone, without the earlier conversation, because with it in view the model repeated what it had said before instead of what the new photo showed. To see what the camera sees, `GET /api/voice/photo` (with the token) returns a photo taken now.
 
+### Presence
+
+With the XIAO connected, Volt notices when you're at the desk. Every 2 seconds, between photos, the XIAO checks a frame with two of Espressif's on-board detectors: one for faces, one for people (a person whichever way they're facing, which matters because the camera sees you from the side while you look at your monitor). It sends the PC only the counts and scores; the frame never leaves the board. `pc/presence.py` decides from those: one sighting and you're here; three minutes without one and you've gone. The pet uses that for its welcome back, its nap while you're away, and the break nudge (see [Volt](#volt)).
+
+Optional, in `desk_config.json`:
+
+```json
+"presence": {"away_after": 180, "break_after": 3600, "min_score": 0.5, "min_person": 0.6}
+```
+
+- `away_after`: seconds without a sighting before you count as gone (180).
+- `break_after`: seconds at the desk before Volt suggests a break (3600).
+- `min_score`, `min_person`: the lowest face and person scores that count. In testing, a person scored 0.55-0.8 at the desk; with nobody there, things in the room scored up to about 0.5.
+- `"presence": false` turns it off.
+
+`GET /api/presence` (with the token) shows the state, how long you've been sitting or away, and `face_pct` / `person_pct`: how often each detector saw you over the last 10 minutes, to tune by. `GET /api/voice/photo?view=face` shows the image the detectors run on.
+
 ### Claude usage
 
 `GET /api/usage` combines the sources below. Each dial takes the freshest source that has its number, and greys out after 30 minutes without an update.
@@ -202,7 +219,7 @@ Volt's needs live on the PC in `pc/pet_state.json` (gitignored), kept by `pc/pet
 | Battery | −6 | −2 | Charge fills it to 100%; Play costs 10, and needs at least 15 |
 | Fun | −8 | 0 | Play +10, plus 4 per spark caught (40 at most); Pet +8 |
 
-Its mood, in priority order: **gaming** whenever you're playing a game on the PC: Volt holds a controller with its buttons lighting up, eyes tracking the action, and now and then cheers with sparkles, with a note like *Playing WARDOGS with you*. It plays along even past bedtime, and while you play his Fun rises instead of falling (+30 an hour) and every 20 minutes earns an XP (inside the daily cap). See [Games](#games) for how it knows. Then **working** while something on the PC has said it's busy (see [Busy](#busy-volts-working-mood)): Volt sits behind a little laptop, wings tapping the keys, eyes reading the screen, 1s and 0s drifting up, with its note, such as *Rendering video*. (The examples also show watching an AI agent's task log for this.) Then **sleepy** at night; **hungry** (a flat-battery thought bubble) when Battery is under 20; **happy** for 20 seconds after you look after it, or for 90 seconds after any Controls button turns on (*Spotify is on!*); **nervous** (darting eyes, a sweat drop) while a Claude usage dial is at 80% or more; **sad** when Fun is under 20; **happy** when every need is 70 or more; otherwise **idle**. The reason shows as a line of text, such as *Battery low: tap Charge*.
+Its mood, in priority order: **gaming** whenever you're playing a game on the PC: Volt holds a controller with its buttons lighting up, eyes tracking the action, and now and then cheers with sparkles, with a note like *Playing WARDOGS with you*. It plays along even past bedtime, and while you play his Fun rises instead of falling (+30 an hour) and every 20 minutes earns an XP (inside the daily cap). See [Games](#games) for how it knows. Then **working** while something on the PC has said it's busy (see [Busy](#busy-volts-working-mood)): Volt sits behind a little laptop, wings tapping the keys, eyes reading the screen, 1s and 0s drifting up, with its note, such as *Rendering video*. (The examples also show watching an AI agent's task log for this.) Then **sleepy** at night. With the XIAO's camera in the case (see [Presence](#presence)): **happy** for 90 seconds when you come back to the desk (*Welcome back! Away 42 min*), and **sleepy** while you're away (*Napping till you're back (25 min)*). Then **hungry** (a flat-battery thought bubble) when Battery is under 20; **happy** for 20 seconds after you look after it, or for 90 seconds after any Controls button turns on (*Spotify is on!*); **idle** with a nudge after an hour at the desk without a break (*You've sat 1 h 5 min: stretch break?*, presence again); **nervous** (darting eyes, a sweat drop) while a Claude usage dial is at 80% or more; **sad** when Fun is under 20; **happy** when every need is 70 or more; otherwise **idle**. The reason shows as a line of text, such as *Battery low: tap Charge*.
 
 The display dresses Volt for the weather on its own:
 
@@ -273,6 +290,7 @@ python test_leveldb_lite.py
 python test_claude_oauth.py
 python test_voice.py
 python test_talk.py
+python test_presence.py
 ```
 
 ## Licence

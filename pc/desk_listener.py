@@ -34,7 +34,10 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  (default "Working on something"). For any script or tool that
                                  wants him to look busy while it runs; see "Busy" in the README
     GET  /api/voice           -> {"ok", "port", "connected", "last": {"text", "at", "audio_s", "stt_s"} | null}
-    GET  /api/voice/photo     -> a JPEG from the XIAO's camera, taken now (503 if none)
+    GET  /api/voice/photo     -> a JPEG from the XIAO's camera, taken now (503 if none);
+                                 ?view=face: what its face detector sees, for checking presence
+    GET  /api/presence        -> {"ok", "state": present|away|unknown, "sitting_s" | "away_s",
+                                  "arrived_at", "away_for", "seen_pct", "checks"}
                                  the XIAO's voice link (voice.py): it asks here for the TCP port,
                                  then streams "Hey Volt" prompts to it. "voice": false turns it off
     GET  /health              -> {"ok": true}   (no token; for a quick reachability test)
@@ -163,7 +166,16 @@ def load_config(path=CONFIG_PATH):
                 and all(isinstance(a, int) for a in games.get("ignore_steam_apps", []))):
             raise ConfigError('"pet.games" must be false or {"steam": true/false, '
                               '"processes": {"Game.exe": "Name"}, "ignore_steam_apps": [app ids]}')
-    return {"token": token, "port": port, "buttons": buttons, "account_usage": account, "pet": pet}
+    # Sections main() passes straight to their own modules, which take their defaults
+    # from it: each may be false (turned off) or an object.
+    sections = {}
+    for key in ("voice", "radar", "presence"):
+        v = cfg.get(key, {})
+        if v is not False and not isinstance(v, dict):
+            raise ConfigError(f'"{key}" must be false or an object')
+        sections[key] = v
+    return {"token": token, "port": port, "buttons": buttons, "account_usage": account, "pet": pet,
+            **sections}
 
 
 def _check_argv(argv, where):
@@ -407,10 +419,13 @@ def pet_view(desk, pet, action=None, score=None, wear=None):
     with PET_LOCK:
         work = (LANGCHAT.poll() if LANGCHAT else None) or BUSY.poll()
         game = GAMES.poll() if GAMES else None
+        seen = PRESENCE.view() if PRESENCE else None
         pet.watch(buttons)
         if wear:
-            return pet.wear(*wear, usage_pct=peak, work=work, game=game)
-        return pet.act(action, peak, score, work, game) if action else pet.view(peak, work=work, game=game)
+            return pet.wear(*wear, usage_pct=peak, work=work, game=game, presence=seen)
+        if action:
+            return pet.act(action, peak, score, work, game, presence=seen)
+        return pet.view(peak, work=work, game=game, presence=seen)
 
 
 def make_handler(desk, token, pet=None):
@@ -490,9 +505,15 @@ def make_handler(desk, token, pet=None):
                     self._send(200, dict(VOICE.view(), port=VOICE.port) if VOICE
                                else {"ok": False, "message": "Voice is off on the PC"})
                 return
-            if self.path == "/api/voice/photo":   # a photo from the XIAO's camera, to check it
+            if self.path == "/api/presence":
                 if self._authorized():
-                    jpeg = VOICE.snapshot() if VOICE else None
+                    self._send(200, PRESENCE.view() if PRESENCE
+                               else {"ok": False, "message": "No presence: needs the XIAO (voice on)"})
+                return
+            if path == "/api/voice/photo":   # a photo from the XIAO's camera, to check it
+                if self._authorized():
+                    view = "face" if query == "view=face" else None   # what the face detector sees
+                    jpeg = VOICE.snapshot(view=view) if VOICE else None
                     if jpeg:
                         self._send_jpeg(jpeg)
                     else:
@@ -567,12 +588,14 @@ from pet import Pet
 from sysstats import SysMonitor
 import radar
 import voice
+import presence
 import talk
 
 STATS = None      # SysMonitor, started by main()
 RADAR = None      # radar.Radar unless "radar": false in the config
 VOICE = None      # voice.VoiceHub unless "voice": false (or its port is taken)
 TALK = None       # talk.Talk: answers voice prompts and shows them on the display
+PRESENCE = None   # presence.Presence: are you at the desk? (the XIAO's camera)
 
 USAGE_STALE_SECONDS = 1800
 STATUSLINE_PAYLOAD = Path.home() / ".claude" / "statusline-payload.json"
@@ -886,7 +909,7 @@ def main(argv):
                                 steam=games.get("steam", True), ignore=games.get("ignore_steam_apps", []))
     global STATS, RADAR, VOICE
     STATS = SysMonitor()
-    if cfg.get("radar", True) is not False:
+    if cfg["radar"] is not False:
         RADAR = radar.Radar(HERE / "radar_cache")
     try:
         server = ListenerServer(("0.0.0.0", cfg["port"]), make_handler(desk, cfg["token"], pet))
@@ -895,13 +918,17 @@ def main(argv):
         log.debug("port %d busy (%s); another listener is running", cfg["port"], e)
         return 0
     threading.Thread(target=STATS.run, daemon=True).start()
-    VOICE = voice.start(cfg["token"], cfg.get("voice", {}))
+    VOICE = voice.start(cfg["token"], cfg["voice"])
     if VOICE:
         global TALK
-        TALK = talk.Talk(cfg["token"], cfg.get("voice", {}), look=VOICE.snapshot)
+        TALK = talk.Talk(cfg["token"], cfg["voice"], look=VOICE.snapshot)
         TALK.camera = lambda: VOICE.connected is not None
         VOICE.on_listen, VOICE.on_idle = TALK.listening, TALK.nothing
         VOICE.on_prompt, VOICE.on_error = TALK.prompt, TALK.failed
+        if cfg["presence"] is not False:
+            global PRESENCE
+            PRESENCE = presence.Presence(cfg["presence"])
+            VOICE.on_faces = PRESENCE.check
     threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()
     if cfg.get("account_usage", True):
         global ACCOUNT
