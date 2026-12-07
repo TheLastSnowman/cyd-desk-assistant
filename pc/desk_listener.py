@@ -33,6 +33,9 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  seconds (default 120, at most 3600; 0 stops), showing the note
                                  (default "Working on something"). For any script or tool that
                                  wants him to look busy while it runs; see "Busy" in the README
+    GET  /api/voice           -> {"ok", "port", "connected", "last": {"text", "at", "audio_s", "stt_s"} | null}
+                                 the XIAO's voice link (voice.py): it asks here for the TCP port,
+                                 then streams "Hey Volt" prompts to it. "voice": false turns it off
     GET  /health              -> {"ok": true}   (no token; for a quick reachability test)
 
 Discovery (so the display never needs this PC's IP address): the display broadcasts
@@ -479,6 +482,11 @@ def make_handler(desk, token, pet=None):
                 if self._authorized():
                     self._radar(path, query)
                 return
+            if self.path == "/api/voice":
+                if self._authorized():
+                    self._send(200, dict(VOICE.view(), port=VOICE.port) if VOICE
+                               else {"ok": False, "message": "Voice is off on the PC"})
+                return
             if self.path == "/api/stats":
                 if self._authorized():
                     self._send(200, STATS.view() if STATS else {"ok": False, "message": "no stats"})
@@ -547,9 +555,11 @@ from games import GameWatcher
 from pet import Pet
 from sysstats import SysMonitor
 import radar
+import voice
 
 STATS = None      # SysMonitor, started by main()
 RADAR = None      # radar.Radar unless "radar": false in the config
+VOICE = None      # voice.VoiceHub unless "voice": false (or its port is taken)
 
 USAGE_STALE_SECONDS = 1800
 STATUSLINE_PAYLOAD = Path.home() / ".claude" / "statusline-payload.json"
@@ -861,7 +871,7 @@ def main(argv):
             global GAMES
             GAMES = GameWatcher(processes=games.get("processes", {}),
                                 steam=games.get("steam", True), ignore=games.get("ignore_steam_apps", []))
-    global STATS, RADAR
+    global STATS, RADAR, VOICE
     STATS = SysMonitor()
     if cfg.get("radar", True) is not False:
         RADAR = radar.Radar(HERE / "radar_cache")
@@ -872,6 +882,7 @@ def main(argv):
         log.debug("port %d busy (%s); another listener is running", cfg["port"], e)
         return 0
     threading.Thread(target=STATS.run, daemon=True).start()
+    VOICE = voice.start(cfg["token"], cfg.get("voice", {}))
     threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()
     if cfg.get("account_usage", True):
         global ACCOUNT

@@ -1,0 +1,344 @@
+"""Voice link for the XIAO ESP32-S3 Sense: "Hey Volt", then a spoken prompt.
+
+The XIAO listens for the wake phrase itself (ESP-SR, on the board) and only then
+streams what it hears to this PC, where Whisper turns it into text. Nothing leaves
+the local network, and nothing is sent while nobody has said "Hey Volt".
+
+The XIAO finds this PC the way the display does (UDP discovery, see desk_listener.py),
+asks GET /api/voice for the port, and keeps one TCP connection open to it.
+
+Handshake (text lines):
+    PC   -> XIAO   VOLT1 <nonce>                 nonce: 32 hex digits
+    XIAO -> PC     AUTH <hmac>                   HMAC-SHA256(token, "VOLTAUTH|<nonce>"), hex
+    PC   -> XIAO   OK
+Then frames both ways: one type byte, a 4-byte big-endian payload length, the payload.
+
+    XIAO -> PC  H  hello, JSON {"fw": version}
+                S  an utterance starts, JSON {"wake": phrase, "rate": 16000}
+                A  audio: 16-bit little-endian mono PCM at that rate
+                E  the utterance ended, JSON {"reason": "silence" | "limit" | "nothing"}
+    PC -> XIAO  T  text, JSON {"kind": "heard" | "error", "text": ...}
+    both        K  keepalive, empty; each side sends one every KEEPALIVE seconds
+
+Audio starts a moment before the wake phrase was recognised, so the first words of the
+prompt aren't clipped; the phrase itself is stripped from the transcript here.
+"""
+
+import hmac
+import json
+import logging
+import re
+import secrets
+import socket
+import socketserver
+import struct
+import threading
+import time
+
+log = logging.getLogger("desk_listener.voice")
+
+VOICE_PORT = 8767
+KEEPALIVE = 15                 # seconds between keepalives; the link drops after 3 missed
+MAX_FRAME = 512 * 1024         # a camera frame fits; anything bigger is a broken stream
+MAX_UTTERANCE_S = 30           # audio beyond this is dropped (the XIAO stops at 15)
+RATE = 16000
+FRAME_TYPES = set(b"HSAEKT")
+
+# Whisper hears "Hey Volt" as all of these and more.
+_WAKE = re.compile(r"^\W*(?:hey|hay|hi|a)[\s,.!-]*(?:volt|vault|bolt|vote|volts|vaults|bold|walt)\b[\s,.!?-]*",
+                   re.IGNORECASE)
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def new_nonce():
+    return secrets.token_hex(16)
+
+
+def auth_mac(token, nonce):
+    return hmac.new(token.encode(), f"VOLTAUTH|{nonce}".encode(), "sha256").hexdigest()
+
+
+def check_auth(token, nonce, line):
+    """True if `line` (bytes, without the newline) is the right AUTH answer for `nonce`."""
+    m = re.fullmatch(rb"AUTH ([0-9a-f]{64})", line.strip())
+    return bool(m) and hmac.compare_digest(m.group(1).decode(), auth_mac(token, nonce))
+
+
+def encode_frame(kind, payload=b""):
+    if isinstance(kind, str):
+        kind = kind.encode()
+    if isinstance(payload, (dict, list)):
+        payload = json.dumps(payload).encode()
+    return kind + struct.pack(">I", len(payload)) + payload
+
+
+class FrameReader:
+    """Splits a byte stream into (type, payload) frames, however it arrives in pieces."""
+
+    def __init__(self, max_frame=MAX_FRAME):
+        self.buf = bytearray()
+        self.max_frame = max_frame
+
+    def feed(self, data):
+        self.buf += data
+        frames = []
+        while len(self.buf) >= 5:
+            kind = self.buf[0]
+            if kind not in FRAME_TYPES:
+                raise ProtocolError(f"unknown frame type {kind!r}")
+            (size,) = struct.unpack(">I", self.buf[1:5])
+            if size > self.max_frame:
+                raise ProtocolError(f"frame of {size} bytes is too big")
+            if len(self.buf) < 5 + size:
+                break
+            frames.append((chr(kind), bytes(self.buf[5:5 + size])))
+            del self.buf[:5 + size]
+        return frames
+
+
+def parse_json(payload):
+    """A frame's JSON payload as a dict; {} if it is empty or not a JSON object."""
+    try:
+        v = json.loads(payload.decode("utf-8")) if payload else {}
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def strip_wake(text):
+    """The prompt without the wake phrase in front, and tidied: "Hey Volt, what's up" ->
+    "What's up". Text that doesn't start with the phrase comes back unchanged."""
+    rest = _WAKE.sub("", text.strip(), count=1).strip()
+    return rest[:1].upper() + rest[1:] if rest else ""
+
+
+class Utterance:
+    """The audio of one prompt, capped at MAX_UTTERANCE_S."""
+
+    def __init__(self, rate=RATE, wake=""):
+        self.rate = rate if isinstance(rate, int) and 8000 <= rate <= 48000 else RATE
+        self.wake = wake if isinstance(wake, str) else ""
+        self.pcm = bytearray()
+        self.limit = self.rate * 2 * MAX_UTTERANCE_S
+        self.started = time.monotonic()
+
+    def add(self, chunk):
+        room = self.limit - len(self.pcm)
+        if room > 0:
+            self.pcm += chunk[:room - (room % 2)]
+
+    @property
+    def seconds(self):
+        return len(self.pcm) / (2 * self.rate)
+
+
+class Transcriber:
+    """faster-whisper on the CPU (int8), loaded on first use and kept.
+
+    The CPU, not the GPU, on purpose: the GPU is left to Ollama, which needs it far more,
+    and faster-whisper's GPU support is NVIDIA-only. A few seconds of speech take well
+    under a second with "base".
+    """
+
+    def __init__(self, model="base", prompt=""):
+        self.model_name = model
+        self.prompt = prompt or None
+        self._model = None
+        self._lock = threading.Lock()
+
+    def _load(self):
+        if self._model is None:
+            from faster_whisper import WhisperModel   # optional: only needed for voice
+            t = time.monotonic()
+            self._model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
+            log.info("whisper %s loaded in %.1fs", self.model_name, time.monotonic() - t)
+        return self._model
+
+    def transcribe(self, pcm, rate=RATE):
+        import numpy as np
+        audio = np.frombuffer(bytes(pcm), dtype="<i2").astype(np.float32) / 32768.0
+        if rate != RATE:   # Whisper wants 16 kHz; the XIAO sends that, but be safe
+            n = int(len(audio) * RATE / rate)
+            audio = np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio)
+            audio = audio.astype(np.float32)
+        with self._lock:
+            segments, _ = self._load().transcribe(audio, language="en", vad_filter=True,
+                                                  initial_prompt=self.prompt)
+            return "".join(s.text for s in segments).strip()
+
+
+class VoiceHub:
+    """What the rest of the listener sees of the voice link: the device that is
+    connected (if any) and the prompts it has heard."""
+
+    def __init__(self, transcriber, on_prompt=None):
+        self.transcriber = transcriber
+        self.on_prompt = on_prompt       # called with (text, seconds) from the link's thread
+        self.connected = None            # address of the XIAO, or None
+        self.last = None                 # {"text", "at", "audio_s", "stt_s"} of the last prompt
+        self._send = None
+        self._lock = threading.Lock()
+
+    def attach(self, address, send):
+        with self._lock:
+            self.connected, self._send = address, send
+
+    def detach(self, send):
+        with self._lock:
+            if self._send is send:
+                self.connected, self._send = None, None
+
+    def send(self, kind, payload=b""):
+        """Send a frame to the XIAO; False if none is connected or the send failed."""
+        with self._lock:
+            send = self._send
+        if not send:
+            return False
+        try:
+            send(encode_frame(kind, payload))
+            return True
+        except OSError:
+            return False
+
+    def heard(self, utt):
+        """Transcribe a finished utterance and pass the prompt on."""
+        if utt.seconds < 0.3:
+            return None
+        t = time.monotonic()
+        try:
+            raw = self.transcriber.transcribe(utt.pcm, utt.rate)
+        except Exception as e:   # missing faster-whisper, a bad model name, ...
+            log.warning("voice: transcription failed: %s", e)
+            self.send("T", {"kind": "error", "text": "Couldn't transcribe that"})
+            return None
+        stt = time.monotonic() - t
+        text = strip_wake(raw)
+        log.info("voice: %.1fs of audio -> %r (%.2fs)", utt.seconds, raw, stt)
+        self.last = {"text": text, "at": time.time(), "audio_s": round(utt.seconds, 1),
+                     "stt_s": round(stt, 2)}
+        self.send("T", {"kind": "heard", "text": text})
+        if text and self.on_prompt:
+            self.on_prompt(text, utt.seconds)
+        return text
+
+    def view(self):
+        return {"ok": True, "connected": self.connected is not None, "last": self.last}
+
+
+def make_voice_handler(token, hub):
+    class VoiceHandler(socketserver.BaseRequestHandler):
+        def handle(self):
+            sock = self.request
+            who = "%s:%d" % self.client_address[:2]   # the port tells reconnects apart
+            sock.settimeout(5)
+            nonce = new_nonce()
+            try:
+                sock.sendall(f"VOLT1 {nonce}\n".encode())
+                line = _read_line(sock)
+            except OSError:
+                return
+            if not check_auth(token, nonce, line):
+                log.warning("voice: bad auth from %s", who)
+                return
+            sock.sendall(b"OK\n")
+            send_lock = threading.Lock()
+
+            def send(data):
+                with send_lock:
+                    sock.sendall(data)
+
+            hub.attach(self.client_address[0], send)
+            log.info("voice: XIAO connected from %s", who)
+            sock.settimeout(KEEPALIVE)
+            reader, utt, quiet, last_ka = FrameReader(), None, 0, time.monotonic()
+            try:
+                while True:
+                    if time.monotonic() - last_ka >= KEEPALIVE:
+                        send(encode_frame("K"))
+                        last_ka = time.monotonic()
+                    try:
+                        data = sock.recv(8192)
+                    except socket.timeout:
+                        quiet += 1
+                        if quiet >= 3:
+                            log.info("voice: %s went quiet", who)
+                            return
+                        continue
+                    if not data:
+                        return
+                    quiet = 0
+                    for kind, payload in reader.feed(data):
+                        if kind == "H":
+                            log.info("voice: hello %s", parse_json(payload))
+                        elif kind == "S":
+                            info = parse_json(payload)
+                            utt = Utterance(info.get("rate", RATE), info.get("wake", ""))
+                        elif kind == "A" and utt is not None:
+                            utt.add(payload)
+                        elif kind == "E" and utt is not None:
+                            reason = parse_json(payload).get("reason", "?")
+                            done, utt = utt, None
+                            if reason == "nothing":
+                                log.info("voice: woke but heard nothing")
+                                continue
+                            hub.heard(done)
+            except (OSError, ProtocolError) as e:
+                log.info("voice: link from %s closed: %s", who, e)
+            finally:
+                hub.detach(send)
+
+    return VoiceHandler
+
+
+def _read_line(sock, limit=200):
+    buf = bytearray()
+    while not buf.endswith(b"\n"):
+        c = sock.recv(1)
+        if not c or len(buf) > limit:
+            break
+        buf += c
+    return bytes(buf).rstrip(b"\r\n")
+
+
+def _preload(transcriber):
+    try:
+        transcriber._load()
+    except Exception as e:   # faster-whisper missing: say so once, at startup
+        log.warning("voice: Whisper unavailable (%s); prompts won't be transcribed", e)
+
+
+class VoiceServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def server_bind(self):
+        import os
+        if os.name == "nt":   # same reason as desk_listener.ListenerServer
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def start(token, cfg):
+    """Start the voice link from the "voice" section of desk_config.json. Returns the
+    VoiceHub, or None if it is turned off or its port is taken."""
+    if cfg is False:
+        return None
+    cfg = cfg if isinstance(cfg, dict) else {}
+    port = cfg.get("port", VOICE_PORT)
+    words = ["Volt"] + [w for w in cfg.get("words", []) if isinstance(w, str)]
+    prompt = cfg.get("prompt") or f"Hey Volt. Words you may hear: {', '.join(words)}."
+    hub = VoiceHub(Transcriber(cfg.get("whisper_model", "base"), prompt))
+    try:
+        server = VoiceServer(("0.0.0.0", port), make_voice_handler(token, hub))
+    except OSError as e:
+        log.warning("voice: port %d busy (%s); voice link off", port, e)
+        return None
+    hub.port = port
+    # Load Whisper now, not on the first prompt (that one took ~10 s to answer otherwise).
+    threading.Thread(target=_preload, args=(hub.transcriber,), name="whisper-load", daemon=True).start()
+    threading.Thread(target=server.serve_forever, name="voice", daemon=True).start()
+    log.info("voice link on TCP %d (whisper %s)", port, hub.transcriber.model_name)
+    return hub

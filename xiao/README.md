@@ -1,0 +1,56 @@
+# Volt's XIAO: "Hey Volt"
+
+Firmware for the Seeed XIAO ESP32-S3 Sense that sits in Volt's forehead (see `case/`).
+It listens for **"Hey Volt"** on the board, then streams what you say next to the desk
+listener on your PC (`pc/voice.py`), which turns it into text with Whisper. Nothing is
+sent anywhere until it hears the phrase, and nothing leaves your network.
+
+Status: the voice prompt reaches the PC as text. Answering it (a local model in Ollama,
+with the camera as a tool) and showing the answer on the display come next.
+
+## How it works
+
+- **The wake phrase** is recognised by Espressif's ESP-SR, on the XIAO. There is no
+  trained "Hey Volt" model: MultiNet7 (English) takes the phrase as text and works out
+  how it sounds. Change `WAKE_PHRASE` in `main/audio.c` to use another one. If it
+  triggers too rarely, lower `WAKE_THRESHOLD`; too often, raise it.
+- **End of speech** comes from ESP-SR's VADNet: about 0.8 s of quiet after you've spoken
+  ends the prompt. Prompts stop at 15 s.
+- **Nothing is clipped:** the stream starts 1.5 s before the phrase was recognised, so
+  "Hey Volt what time is it" in one breath arrives whole. The PC strips the phrase.
+- **The PC is found by itself**, the way the display finds it (UDP discovery, answered
+  only by a listener that knows your token), then the XIAO asks `/api/voice` for the
+  voice port and keeps one TCP connection open to it.
+
+## Build and flash
+
+Needs [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/get-started/)
+**5.5** (not the Arduino framework the display uses: ESP-SR's models need ESP-IDF's
+build, which writes them to their own flash partition).
+
+1. Settings: the build uses the display's `firmware/include/secrets.h` (Wi-Fi and
+   `PC_TOKEN`). To give the XIAO different ones, copy `main/secrets.example.h` to
+   `main/secrets.h`.
+2. Open an ESP-IDF terminal (on Windows, "ESP-IDF 5.5 PowerShell" from the Start menu,
+   or run `C:\Espressif\esp-idf\export.ps1`), then from this folder:
+
+```
+idf.py set-target esp32s3
+idf.py build
+idf.py -p COM5 flash monitor
+```
+
+Use your XIAO's port in place of `COM5`. The first build downloads ESP-SR and takes a few
+minutes. `flash` writes the app and the speech models.
+
+**Unplug the display's cable from the XIAO while its USB is connected**, so the CYD's
+5 V and the USB's 5 V never meet. Once it is in the case it is powered from the CYD.
+
+## Tuning
+
+`idf.py monitor` prints the microphone's peak level every 10 s. Talking at a normal
+volume from where you sit, it should peak somewhere around 8000-25000. Raise or lower
+`MIC_GAIN` in `main/audio.c` to get there.
+
+On the PC, `"voice"` in `desk_config.json` sets the Whisper model and extra words to
+expect (see the main README).

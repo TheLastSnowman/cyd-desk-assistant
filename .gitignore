@@ -9,3 +9,10 @@ case/
 pc/radar_cache/
 pc/*.bak
 .claude/
+xiao/build/
+xiao/managed_components/
+xiao/sdkconfig
+xiao/sdkconfig.old
+xiao/main/secrets.h
+xiao/build_log.txt
+xiao/flash_log.txt

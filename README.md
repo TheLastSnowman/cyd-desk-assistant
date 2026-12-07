@@ -14,7 +14,10 @@ A desk display on the ESP32-2432S028R "Cheap Yellow Display" (CYD), with four ta
 firmware/   PlatformIO project for the CYD (C++, TFT_eSPI + XPT2046_Touchscreen)
 pc/         desk_listener.py: a small HTTP server on the PC for the PC, Usage and Pet tabs
 pc/examples/  the author's own buttons (VR on/off, LangChat) as worked examples
+xiao/       ESP-IDF project for an optional XIAO ESP32-S3 Sense: "Hey Volt" voice prompts
 ```
+
+**Voice (optional, in progress):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC. Answers aren't wired up yet. See [Voice](#voice) and `xiao/README.md`.
 
 **What you need:** the two-USB CYD (ESP32-2432S028R with ST7789), [PlatformIO](https://platformio.org/), and a **Windows** PC on the same network running Python 3. The listener uses Windows-only pieces (the registry, `tasklist`, scheduled tasks, Windows services), so the PC, Pet and Usage tabs need Windows; the clock and weather work without a PC at all.
 
@@ -132,6 +135,22 @@ It reads the token from `desk_config.json`, keeps track of which sessions are st
 - `"radar": false` in `desk_config.json` turns it off.
 - If RainViewer changes its free tier, the Iowa Environmental Mesonet's US radar composite is the fallback to switch to.
 
+### Voice
+
+`pc/voice.py` is the PC end of the XIAO's "Hey Volt" link (`xiao/`). The XIAO finds the listener by discovery like the display does, asks `GET /api/voice` for the port (TCP 8767), and keeps one connection open, authenticated with the same token. After "Hey Volt" it streams the prompt, and [faster-whisper](https://github.com/SYSTRAN/faster-whisper) turns it into text (`python -m pip install faster-whisper`; without it the rest of the listener works and the log says so).
+
+Whisper runs on the CPU (int8), on purpose: the GPU stays free for the local model that will answer, and faster-whisper's GPU support is NVIDIA-only anyway. It loads when the listener starts, and a few seconds of speech take about half a second with the `base` model. Its first load downloads the model (about 145 MB).
+
+Optional, in `desk_config.json`:
+
+```json
+"voice": {"whisper_model": "base", "words": ["LangChat", "Spotify"]}
+```
+
+- `whisper_model`: `tiny`, `base` (default) or `small`; bigger is more accurate and slower.
+- `words`: names Whisper should expect, so it spells them right ("Volt" is always included).
+- `port`: the voice link's TCP port (8767). `"voice": false` turns the link off.
+
 ### Claude usage
 
 `GET /api/usage` combines the sources below. Each dial takes the freshest source that has its number, and greys out after 30 minutes without an update.
@@ -240,6 +259,7 @@ python test_radar.py
 python test_langchat_activity.py
 python test_leveldb_lite.py
 python test_claude_oauth.py
+python test_voice.py
 ```
 
 ## Licence
