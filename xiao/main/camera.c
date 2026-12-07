@@ -148,6 +148,9 @@ void camera_start(void) {
     if (s_ok) {
         sensor_t *s = esp_camera_sensor_get();
         if (s && s->set_hmirror) s->set_hmirror(s, HMIRROR);
+        // Simple white balance: the default "advanced" one is tuned for OmniVision's own lens
+        // and tints this module's photos magenta (R-G +27, B-G +14 under room light; ~0 with this).
+        if (s && s->set_reg) s->set_reg(s, 0x5183, 0xff, 0x94);
         ESP_LOGI(TAG, "camera ready (sensor PID 0x%x)", s ? s->id.PID : 0);
     } else {
         ESP_LOGW(TAG, "no camera (%s); photo requests will come back empty", esp_err_to_name(err));

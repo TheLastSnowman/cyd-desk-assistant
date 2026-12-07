@@ -28,7 +28,9 @@ person detectors, on the board; see Presence in the main README).
 - **The camera** (the Sense's OV5640) takes a photo only when the PC asks for one, and
   sends it back over the same connection as a 640x480 JPEG (`main/camera.c`). It sits
   idle otherwise. The sensor's picture comes out mirrored, which `HMIRROR` undoes; the
-  PC turns it upright (`camera_rotate`, see the main README).
+  PC turns it upright (`camera_rotate`, see the main README). White balance is set to the
+  sensor's "simple" mode (register `0x5183`): the default "advanced" mode is tuned for
+  OmniVision's own lens and tints this module's photos magenta.
 
 - **Presence:** every 2 s (`PRESENCE_EVERY_MS`) the camera task decodes a frame, turns it
   upright and halves it (`main/face.cpp`, `ROTATE_CW`), and runs Espressif's
