@@ -32,6 +32,7 @@ def test_tidy():
     t = T.tidy(words, limit=50)
     assert t.endswith("...") and len(t) <= 53
     assert T.tidy("   ") == ""
+    assert T.tidy("<channel|>You hold a mug.") == "You hold a mug."
 
 
 def test_build_messages_keeps_recent_history():
@@ -51,8 +52,8 @@ def test_system_prompt_has_the_time():
 
 
 def fake_chat(pieces, fail=None):
-    def chat(url, model, messages, keep_alive):
-        chat.messages = messages
+    def chat(url, model, messages, keep_alive, tools=None):
+        chat.messages, chat.tools = messages, tools
         if fail:
             raise fail
         yield from pieces
@@ -106,7 +107,7 @@ def test_empty_answer_gets_a_line():
 def test_new_prompt_cancels_old_answer():
     t, sent = make_talk(None)
 
-    def chat(url, model, messages, keep_alive):
+    def chat(url, model, messages, keep_alive, tools=None):
         yield "Part one. "
         t._cancel.set()          # as if "Hey Volt" was heard again mid-answer
         yield "Part two."
@@ -127,6 +128,68 @@ def test_events_push_states():
     t.failed("Nope")
     got = [(m["state"], m["a"]) for m in states(sent)]
     assert got == [("listening", ""), ("idle", ""), ("error", "Nope")]
+
+
+def camera_chat(first, second):
+    """A model that answers `first` to the question and `second` once it has a photo."""
+    def chat(url, model, messages, keep_alive, tools=None):
+        chat.calls.append((list(messages), tools))
+        yield from (first if len(chat.calls) == 1 else second)
+    chat.calls = []
+    return chat
+
+
+def test_look_takes_a_photo_and_answers_from_it():
+    chat = camera_chat([T.ToolCall("look")], ["A red ", "mug."])
+    shots = []
+    t, sent = make_talk(chat)
+    t.look = lambda: shots.append(1) or b"jpeg"
+    assert t.answer("What am I holding?") == "A red mug."
+    assert shots == [1]
+    (msgs1, tools1), (msgs2, tools2) = chat.calls
+    assert tools1 == [T.LOOK_TOOL] and tools2 is None          # no second look
+    assert T.CAMERA in msgs1[0]["content"]
+    assert msgs2[-2]["tool_calls"][0]["function"]["name"] == "look"
+    photo = msgs2[-1]
+    assert photo["role"] == "tool" and photo["images"] == ["anBlZw=="]   # base64 of b"jpeg"
+    assert [m["state"] for m in states(sent)][:2] == ["thinking", "looking"]
+    assert t.history[-1][:2] == ("What am I holding?", "A red mug.")   # text only, no photo
+
+
+def test_no_camera_no_tool():
+    chat = camera_chat(["Paris."], [])
+    t, _ = make_talk(chat)                       # look is None: no XIAO
+    assert t.answer("Capital of France?") == "Paris."
+    msgs, tools = chat.calls[0]
+    assert tools is None and T.CAMERA not in msgs[0]["content"]
+    t.look = lambda: b"x"
+    t.camera = lambda: False                     # a XIAO was set up but isn't connected
+    t.answer("Again?")
+    assert chat.calls[1][1] is None
+
+
+def test_failed_photo_is_told_to_the_model():
+    for look in (lambda: None, lambda: 1 / 0):
+        chat = camera_chat([T.ToolCall("look")], ["My camera isn't working."])
+        t, _ = make_talk(chat)
+        t.look = look
+        assert t.answer("What do you see?") == "My camera isn't working."
+        tool_msg = chat.calls[1][0][-1]
+        assert tool_msg["role"] == "tool" and "images" not in tool_msg
+        assert "didn't work" in tool_msg["content"]
+
+
+def test_other_tools_and_repeat_looks_are_ignored():
+    chat = camera_chat([T.ToolCall("search"), "Hi."], [])
+    t, _ = make_talk(chat)
+    t.look = lambda: b"x"
+    assert t.answer("Hello?") == "Hi." and len(chat.calls) == 1
+
+    chat = camera_chat([T.ToolCall("look")], [T.ToolCall("look"), "Done."])
+    shots = []
+    t, _ = make_talk(chat)
+    t.look = lambda: shots.append(1) or b"x"
+    assert t.answer("Look twice?") == "Done." and shots == [1]
 
 
 if __name__ == "__main__":

@@ -6,7 +6,8 @@ listener on your PC (`pc/voice.py`), which turns it into text with Whisper. Noth
 sent anywhere until it hears the phrase, and nothing leaves your network.
 
 Status: working end to end. The PC answers with a local model in Ollama and the answer
-shows on the display (`pc/talk.py`). Next: the camera, so you can ask what Volt sees.
+shows on the display (`pc/talk.py`). The camera takes a photo when the model needs one
+("what am I holding?"). Next: noticing when you're at the desk.
 
 ## How it works
 
@@ -23,6 +24,10 @@ shows on the display (`pc/talk.py`). Next: the camera, so you can ask what Volt 
 - **The PC is found by itself**, the way the display finds it (UDP discovery, answered
   only by a listener that knows your token), then the XIAO asks `/api/voice` for the
   voice port and keeps one TCP connection open to it.
+- **The camera** (the Sense's OV5640) takes a photo only when the PC asks for one, and
+  sends it back over the same connection as a 640x480 JPEG (`main/camera.c`). It sits
+  idle otherwise. The sensor's picture comes out mirrored, which `HMIRROR` undoes; the
+  PC turns it upright (`camera_rotate`, see the main README).
 
 ## Build and flash
 

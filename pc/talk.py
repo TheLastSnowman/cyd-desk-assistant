@@ -5,6 +5,7 @@ happening to the display as it happens:
 
     listening   "Hey Volt" was heard; the XIAO is streaming
     thinking    the PC has the words (q) and is asking the model
+    looking     the model asked for a photo; the XIAO's camera is taking it
     answer      the answer so far (a); "done" is true on the last one
     idle        nothing to show (woke, but nobody spoke)
     error       something failed; a says what
@@ -21,6 +22,7 @@ The PC sends to the address the display last called the listener from, or broadc
 until it knows it.
 """
 
+import base64
 import hmac
 import json
 import logging
@@ -47,6 +49,33 @@ SYSTEM = (
     "Be friendly and direct. The question was spoken and transcribed, so it may have small "
     "mistakes; answer what was most likely meant. It is {now}."
 )
+
+# Added to SYSTEM when a camera is connected. Without the last two sentences the model
+# skipped the photo for a quarter of the questions that needed one, and once described
+# a face it hadn't seen; with them it was 72/72 right, and never looked when it needn't.
+CAMERA = (" You have a camera facing the person at your desk, but you see nothing unless you "
+          "call the look tool, which takes a photo right now. Whenever the question is about the "
+          "person, something they hold, show or wear, or anything around the desk, call look first "
+          "instead of guessing or asking them to show you. Never describe what you see without it.")
+
+PHOTO_NOTE = "What your camera sees right now."   # sent with the photo
+
+LOOK_TOOL = {"type": "function", "function": {
+    "name": "look",
+    "description": "Take a photo with your camera, which faces the person at the desk. Use it "
+                   "when answering needs to see something: the person, what they are holding, "
+                   "showing, wearing or doing, or the desk and room.",
+    "parameters": {"type": "object", "properties": {}}}}
+
+
+class ToolCall:
+    """What stream_chat yields when the model asks for a tool instead of answering."""
+    def __init__(self, name, arguments=None):
+        self.name, self.arguments = name, arguments or {}
+
+    def message(self):
+        return {"role": "assistant", "content": "",
+                "tool_calls": [{"function": {"name": self.name, "arguments": self.arguments}}]}
 
 
 # ---- pure helpers (tested) -----------------------------------------------------
@@ -86,17 +115,17 @@ def ascii_safe(text):
     return "".join(c for c in text if 32 <= ord(c) < 127)
 
 
-def system_prompt(now=None):
+def system_prompt(now=None, camera=False):
     t = time.localtime(now)
     when = time.strftime("%A, %B %d, %Y, %I:%M %p", t).replace(" 0", " ")
-    return SYSTEM.format(now=when)
+    return SYSTEM.format(now=when) + (CAMERA if camera else "")
 
 
-def build_messages(history, question, now=None):
+def build_messages(history, question, now=None, camera=False):
     """The chat for Ollama: the system prompt, recent exchanges, the new question.
     history is [(question, answer, time)], oldest first."""
     now = time.time() if now is None else now
-    msgs = [{"role": "system", "content": system_prompt(now)}]
+    msgs = [{"role": "system", "content": system_prompt(now, camera)}]
     recent = [h for h in history if now - h[2] <= HISTORY_SECONDS][-HISTORY_TURNS:]
     for q, a, _ in recent:
         msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
@@ -104,7 +133,8 @@ def build_messages(history, question, now=None):
     return msgs
 
 
-_MD = [(re.compile(r"\*\*|__|`+|^#+\s*|^\s*[-*•]\s+", re.M), ""),
+_MD = [(re.compile(r"<\|?[a-z_]*\|>"), ""),    # chat-template tokens that leak (gemma4: "<channel|>")
+       (re.compile(r"\*\*|__|`+|^#+\s*|^\s*[-*•]\s+", re.M), ""),
        (re.compile(r"\s+"), " ")]
 
 
@@ -125,10 +155,14 @@ def tidy(text, limit=MAX_ANSWER):
 
 # ---- Ollama -------------------------------------------------------------------
 
-def stream_chat(url, model, messages, keep_alive, timeout=120):
-    """Yield the answer's text in pieces as Ollama writes it."""
-    body = json.dumps({"model": model, "messages": messages, "stream": True, "think": False,
-                       "keep_alive": keep_alive}).encode()
+def stream_chat(url, model, messages, keep_alive, tools=None, timeout=120):
+    """Yield the answer's text in pieces as Ollama writes it, or a ToolCall if the model
+    asks for one of `tools` instead."""
+    body = {"model": model, "messages": messages, "stream": True, "think": False,
+            "keep_alive": keep_alive}
+    if tools:
+        body["tools"] = tools
+    body = json.dumps(body).encode()
     req = urllib.request.Request(url.rstrip("/") + "/api/chat", body,
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -138,7 +172,11 @@ def stream_chat(url, model, messages, keep_alive, timeout=120):
             d = json.loads(line)
             if d.get("error"):
                 raise RuntimeError(d["error"])
-            piece = d.get("message", {}).get("content", "")
+            msg = d.get("message", {})
+            for call in msg.get("tool_calls") or []:
+                fn = call.get("function", {})
+                yield ToolCall(fn.get("name", ""), fn.get("arguments"))
+            piece = msg.get("content", "")
             if piece:
                 yield piece
             if d.get("done"):
@@ -159,7 +197,7 @@ def warm_up(url, model, keep_alive):
 # ---- the conversation ------------------------------------------------------------
 
 class Talk:
-    def __init__(self, token, cfg=None, sender=None, chat=stream_chat, clock=time.time):
+    def __init__(self, token, cfg=None, sender=None, chat=stream_chat, clock=time.time, look=None):
         cfg = cfg if isinstance(cfg, dict) else {}
         self.token = token
         self.model = cfg.get("model", "gemma4:12b")
@@ -170,6 +208,8 @@ class Talk:
         self.history = []
         self.chat = chat
         self.clock = clock
+        self.look = look                # () -> JPEG bytes or None; the XIAO's camera
+        self.camera = lambda: True      # replaced by the listener: is a XIAO connected right now?
         self._seq = 0
         self._lock = threading.Lock()
         self._busy = threading.Lock()   # one answer at a time
@@ -221,19 +261,34 @@ class Talk:
             self._cancel.clear()
             self.push("thinking", q=question)
             t0 = self.clock()
-            text, last_push, first = "", 0.0, None
+            camera = self.look is not None and self.camera()
+            msgs = build_messages(self.history, question, t0, camera)
+            tools = [LOOK_TOOL] if camera else None
+            text, last_push, first, looked = "", 0.0, None, False
             try:
-                for piece in self.chat(self.ollama, self.model,
-                                       build_messages(self.history, question, t0), self.keep_alive):
-                    if self._cancel.is_set():
-                        log.info("talk: answer to %r cut short by a new prompt", question)
-                        return None
-                    text += piece
-                    if first is None:
-                        first = self.clock() - t0
-                    if self.clock() - last_push >= PUSH_EVERY:
-                        self.push("answer", q=question, a=tidy(text))
-                        last_push = self.clock()
+                pieces = self.chat(self.ollama, self.model, msgs, self.keep_alive, tools=tools)
+                while pieces is not None:
+                    stream, pieces = pieces, None
+                    for piece in stream:
+                        if self._cancel.is_set():
+                            log.info("talk: answer to %r cut short by a new prompt", question)
+                            return None
+                        if isinstance(piece, ToolCall):
+                            if piece.name != "look" or looked:
+                                continue     # unknown tool, or a second look: ignore it
+                            looked = True
+                            # Answer from the photo alone: with earlier answers in view the
+                            # model repeated them over what the new photo showed (8/8 runs).
+                            msgs = build_messages([], question, t0, camera)
+                            msgs += [piece.message(), self._photo_message(question)]
+                            pieces = self.chat(self.ollama, self.model, msgs, self.keep_alive)
+                            break            # answer from the photo, with no tools this time
+                        text += piece
+                        if first is None:
+                            first = self.clock() - t0
+                        if self.clock() - last_push >= PUSH_EVERY:
+                            self.push("answer", q=question, a=tidy(text))
+                            last_push = self.clock()
             except (OSError, urllib.error.URLError, RuntimeError, ValueError) as e:
                 log.warning("talk: Ollama failed: %s", e)
                 self.failed("Couldn't reach the model on the PC. Is Ollama running?")
@@ -243,6 +298,21 @@ class Talk:
             now = self.clock()
             self.history = [h for h in self.history if now - h[2] <= HISTORY_SECONDS][-HISTORY_TURNS + 1:]
             self.history.append((question, answer, now))
-            log.info("talk: %r -> %r (first words %.1fs, all %.1fs)", question, answer,
-                     first or 0, now - t0)
+            log.info("talk: %r -> %r (%sfirst words %.1fs, all %.1fs)", question, answer,
+                     "looked, " if looked else "", first or 0, now - t0)
             return answer
+
+    def _photo_message(self, question):
+        """The tool's reply to "look": the photo, or why there isn't one. The photo is
+        only sent to the model; it isn't saved or kept for later questions."""
+        self.push("looking", q=question)
+        try:
+            jpeg = self.look()
+        except Exception as e:   # the camera must never take the answer down with it
+            log.warning("talk: look failed: %s", e)
+            jpeg = None
+        if not jpeg:
+            return {"role": "tool", "tool_name": "look",
+                    "content": "The camera didn't work just now, so you can't see anything. Say so."}
+        return {"role": "tool", "tool_name": "look", "content": PHOTO_NOTE,
+                "images": [base64.b64encode(jpeg).decode()]}

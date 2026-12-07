@@ -61,5 +61,6 @@ void app_main(void) {
     }
     wifi_start();
     link_start();
+    camera_start();     // first: its DMA buffers need internal RAM that ESP-SR would take
     audio_start();
 }

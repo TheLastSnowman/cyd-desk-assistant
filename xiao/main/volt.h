@@ -2,8 +2,9 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
-#define VOLT_FW_VERSION "0.1.0"
+#define VOLT_FW_VERSION "0.2.0"
 
 // Wi-Fi (main.c). Blocks until connected; returns at once if already.
 void wifi_wait_connected(void);
@@ -18,3 +19,7 @@ bool link_send_json(char type, const char *json);
 
 // The microphone, "Hey Volt" and end-of-speech detection (audio.c).
 void audio_start(void);
+
+// The camera (camera.c): a photo for the PC when it asks (a 'P' frame), sent as an 'I' frame.
+void camera_start(void);
+void camera_request(uint32_t id);

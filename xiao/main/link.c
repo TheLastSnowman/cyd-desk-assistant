@@ -200,6 +200,13 @@ static unsigned char s_in[4096];
 static size_t s_in_len;
 
 static void on_frame(char type, const unsigned char *p, size_t len) {
+    if (type == 'P') {          // the PC wants a photo
+        cJSON *j = cJSON_ParseWithLength((const char *)p, len);
+        cJSON *id = cJSON_GetObjectItem(j, "id");
+        camera_request(cJSON_IsNumber(id) ? (uint32_t)id->valuedouble : 0);
+        cJSON_Delete(j);
+        return;
+    }
     if (type != 'T') return;   // 'K' keepalives just count as life
     cJSON *j = cJSON_ParseWithLength((const char *)p, len);
     cJSON *kind = cJSON_GetObjectItem(j, "kind"), *text = cJSON_GetObjectItem(j, "text");

@@ -17,7 +17,7 @@ pc/examples/  the author's own buttons (VR on/off, LangChat) as worked examples
 xiao/       ESP-IDF project for an optional XIAO ESP32-S3 Sense: "Hey Volt" voice prompts
 ```
 
-**Voice (optional, in progress):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC, asks a local model in Ollama, and shows the answer on the display as it is written. See [Voice](#voice) and `xiao/README.md`.
+**Voice (optional, in progress):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC, asks a local model in Ollama, and shows the answer on the display as it is written. Ask about what's in front of it ("what am I holding?") and it takes a photo with the XIAO's camera to answer. See [Voice](#voice) and `xiao/README.md`.
 
 **What you need:** the two-USB CYD (ESP32-2432S028R with ST7789), [PlatformIO](https://platformio.org/), and a **Windows** PC on the same network running Python 3. The listener uses Windows-only pieces (the registry, `tasklist`, scheduled tasks, Windows services), so the PC, Pet and Usage tabs need Windows; the clock and weather work without a PC at all.
 
@@ -159,6 +159,9 @@ More keys in the same `"voice"` object:
 - `ollama`: Ollama's address (default `http://127.0.0.1:11434`).
 - `keep_alive`: how long Ollama keeps the model loaded after an answer (default `30m`).
 - `ui_port`: the display's UDP port for answers (8768; change `TALK_UI_PORT` in `firmware/include/config.h` to match).
+- `camera_rotate`: degrees clockwise to turn the camera's photos (default 90, for how the Volt case holds the XIAO; 0 if yours sits upright). Needs Pillow.
+
+**The camera.** While a XIAO is connected, the model is given a `look` tool: when a question needs to see something (you, what you're holding or showing, the desk), it asks for a photo, the XIAO takes one right then, and the model answers from it; the display shows "Looking..." meanwhile. Other questions don't take a photo. A photo goes only to the model: it isn't saved, and it isn't kept for later questions. Photo answers are made from the photo and question alone, without the earlier conversation, because with it in view the model repeated what it had said before instead of what the new photo showed. To see what the camera sees, `GET /api/voice/photo` (with the token) returns a photo taken now.
 
 ### Claude usage
 

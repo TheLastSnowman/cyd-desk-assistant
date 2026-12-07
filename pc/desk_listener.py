@@ -34,6 +34,7 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  (default "Working on something"). For any script or tool that
                                  wants him to look busy while it runs; see "Busy" in the README
     GET  /api/voice           -> {"ok", "port", "connected", "last": {"text", "at", "audio_s", "stt_s"} | null}
+    GET  /api/voice/photo     -> a JPEG from the XIAO's camera, taken now (503 if none)
                                  the XIAO's voice link (voice.py): it asks here for the TCP port,
                                  then streams "Hey Volt" prompts to it. "voice": false turns it off
     GET  /health              -> {"ok": true}   (no token; for a quick reachability test)
@@ -489,6 +490,14 @@ def make_handler(desk, token, pet=None):
                     self._send(200, dict(VOICE.view(), port=VOICE.port) if VOICE
                                else {"ok": False, "message": "Voice is off on the PC"})
                 return
+            if self.path == "/api/voice/photo":   # a photo from the XIAO's camera, to check it
+                if self._authorized():
+                    jpeg = VOICE.snapshot() if VOICE else None
+                    if jpeg:
+                        self._send_jpeg(jpeg)
+                    else:
+                        self._send(503, {"ok": False, "message": "No photo: is the XIAO connected, with its camera?"})
+                return
             if self.path == "/api/stats":
                 if self._authorized():
                     self._send(200, STATS.view() if STATS else {"ok": False, "message": "no stats"})
@@ -889,7 +898,8 @@ def main(argv):
     VOICE = voice.start(cfg["token"], cfg.get("voice", {}))
     if VOICE:
         global TALK
-        TALK = talk.Talk(cfg["token"], cfg.get("voice", {}))
+        TALK = talk.Talk(cfg["token"], cfg.get("voice", {}), look=VOICE.snapshot)
+        TALK.camera = lambda: VOICE.connected is not None
         VOICE.on_listen, VOICE.on_idle = TALK.listening, TALK.nothing
         VOICE.on_prompt, VOICE.on_error = TALK.prompt, TALK.failed
     threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()

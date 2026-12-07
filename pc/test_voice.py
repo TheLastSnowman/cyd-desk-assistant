@@ -139,6 +139,44 @@ def test_link_end_to_end():
         server.server_close()
 
 
+def test_snapshot():
+    hub = V.VoiceHub(FakeTranscriber())
+    assert hub.snapshot(timeout=0.1) is None            # no XIAO connected
+    import threading
+    sent = []
+
+    def xiao(data):                                     # answers each request on another thread
+        sent.append(data)
+        pid = json.loads(data[5:])["id"]       # PC -> XIAO frames: FrameReader only takes the other way
+        reply = {2: b"", 3: b"jpeg-3"}.get(pid, b"jpeg")   # id 1 went unsent
+        if pid == 4:                                    # a stale photo first, then the right one
+            threading.Timer(0.02, hub.photo, [struct.pack(">I", 3) + b"old"]).start()
+        if pid != 5:                                    # 5 never answers
+            threading.Timer(0.05, hub.photo, [struct.pack(">I", pid) + reply]).start()
+
+    hub.attach("10.0.0.9", xiao)
+    assert hub.snapshot(timeout=2) is None              # 2: no camera (empty photo)
+    assert hub.snapshot(timeout=2) == b"jpeg-3"
+    assert hub.snapshot(timeout=2) == b"jpeg"           # 4: ignored the stale one
+    t = time.monotonic()
+    assert hub.snapshot(timeout=0.2) is None            # 5: timed out
+    assert time.monotonic() - t < 1
+    assert [d[:1] for d in sent] == [b"P"] * 4
+    hub.photo(b"\x00")                                  # too short: ignored, no crash
+
+
+def test_rotate_jpeg():
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 32), "red").save(buf, "JPEG")
+    jpeg = buf.getvalue()
+    assert Image.open(io.BytesIO(V.rotate_jpeg(jpeg, 90))).size == (32, 64)
+    assert Image.open(io.BytesIO(V.rotate_jpeg(jpeg, -90))).size == (32, 64)
+    assert V.rotate_jpeg(jpeg, 0) is jpeg and V.rotate_jpeg(jpeg, 45) is jpeg
+    assert V.rotate_jpeg(jpeg, "90") is jpeg               # a typo in the config: left alone
+    assert V.rotate_jpeg(b"not a jpeg", 90) == b"not a jpeg"
+
 def test_link_bad_auth_closes():
     hub = V.VoiceHub(FakeTranscriber())
     server = V.VoiceServer(("127.0.0.1", 0), V.make_voice_handler(TOKEN, hub))

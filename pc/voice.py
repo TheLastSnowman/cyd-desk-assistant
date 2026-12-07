@@ -17,7 +17,10 @@ Then frames both ways: one type byte, a 4-byte big-endian payload length, the pa
                 S  an utterance starts, JSON {"wake": phrase, "rate": 16000}
                 A  audio: 16-bit little-endian mono PCM at that rate
                 E  the utterance ended, JSON {"reason": "silence" | "limit" | "nothing"}
+                I  a photo: the request's id (4 bytes, big-endian), then a JPEG; just
+                   the id if there is no camera or the shot failed
     PC -> XIAO  T  text, JSON {"kind": "heard" | "error", "text": ...}
+                P  take a photo, JSON {"id": n}
     both        K  keepalive, empty; each side sends one every KEEPALIVE seconds
 
 Audio starts a moment before the wake phrase was recognised, so the first words of the
@@ -42,7 +45,8 @@ KEEPALIVE = 15                 # seconds between keepalives; the link drops afte
 MAX_FRAME = 512 * 1024         # a camera frame fits; anything bigger is a broken stream
 MAX_UTTERANCE_S = 30           # audio beyond this is dropped (the XIAO stops at 15)
 RATE = 16000
-FRAME_TYPES = set(b"HSAEKT")
+FRAME_TYPES = set(b"HSAEKTI")
+PHOTO_TIMEOUT = 5              # seconds to wait for the camera
 
 # Whisper hears "Hey Volt" as all of these and more.
 _WAKE = re.compile(r"^\W*(?:hey|hay|hi|a)[\s,.!-]*(?:volt|vault|bolt|vote|volts|vaults|bold|walt)\b[\s,.!?-]*",
@@ -184,6 +188,10 @@ class VoiceHub:
         self.last = None                 # {"text", "at", "audio_s", "stt_s"} of the last prompt
         self._send = None
         self._lock = threading.Lock()
+        self._photo_id = 0
+        self._photo = None               # (id, jpeg) of the last photo that came back
+        self._photo_ready = threading.Condition()
+        self.rotate = 0                  # degrees clockwise to turn photos, for how the XIAO is mounted
 
     def attach(self, address, send):
         with self._lock:
@@ -231,6 +239,32 @@ class VoiceHub:
             self._call(self.on_idle)
         return text
 
+    def snapshot(self, timeout=PHOTO_TIMEOUT):
+        """A photo from the XIAO's camera: JPEG bytes, or None if no XIAO is connected,
+        it has no camera, or the photo didn't arrive in time."""
+        with self._photo_ready:
+            self._photo_id = self._photo_id % 0xFFFFFFFF + 1
+            want = self._photo_id
+        t = time.monotonic()
+        if not self.send("P", {"id": want}):
+            return None
+        with self._photo_ready:
+            got = self._photo_ready.wait_for(
+                lambda: self._photo is not None and self._photo[0] == want, timeout)
+            jpeg = self._photo[1] if got else None
+        log.info("voice: photo %d: %s in %.2fs", want,
+                 f"{len(jpeg)} bytes" if jpeg else "none", time.monotonic() - t)
+        return rotate_jpeg(jpeg, self.rotate) if jpeg else None
+
+    def photo(self, payload):
+        """An 'I' frame arrived: wake whoever asked for it."""
+        if len(payload) < 4:
+            return
+        pid = struct.unpack(">I", payload[:4])[0]
+        with self._photo_ready:
+            self._photo = (pid, payload[4:])
+            self._photo_ready.notify_all()
+
     def listening(self):
         self._call(self.on_listen)
 
@@ -247,6 +281,24 @@ class VoiceHub:
 
     def view(self):
         return {"ok": True, "connected": self.connected is not None, "last": self.last}
+
+
+def rotate_jpeg(jpeg, degrees):
+    """The photo turned `degrees` clockwise (a multiple of 90). Needs Pillow; without
+    it, or if the JPEG won't decode, the photo comes back as it was."""
+    degrees = degrees % 360 if isinstance(degrees, int) else 0
+    if degrees not in (90, 180, 270):
+        return jpeg
+    try:
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(jpeg))
+        out = io.BytesIO()
+        img.rotate(-degrees, expand=True).save(out, "JPEG", quality=90)
+        return out.getvalue()
+    except Exception as e:   # ImportError, or a damaged JPEG
+        log.warning("voice: couldn't rotate the photo: %s", e)
+        return jpeg
 
 
 def make_voice_handler(token, hub):
@@ -298,6 +350,8 @@ def make_voice_handler(token, hub):
                             info = parse_json(payload)
                             utt = Utterance(info.get("rate", RATE), info.get("wake", ""))
                             hub.listening()
+                        elif kind == "I":
+                            hub.photo(payload)
                         elif kind == "A" and utt is not None:
                             utt.add(payload)
                         elif kind == "E" and utt is not None:
@@ -360,6 +414,7 @@ def start(token, cfg):
         log.warning("voice: port %d busy (%s); voice link off", port, e)
         return None
     hub.port = port
+    hub.rotate = cfg.get("camera_rotate", 90)   # 90: how the Volt case holds the XIAO
     # Load Whisper now, not on the first prompt (that one took ~10 s to answer otherwise).
     threading.Thread(target=_preload, args=(hub.transcriber,), name="whisper-load", daemon=True).start()
     threading.Thread(target=server.serve_forever, name="voice", daemon=True).start()

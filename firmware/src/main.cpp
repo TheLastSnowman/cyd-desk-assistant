@@ -3073,6 +3073,7 @@ void draw() {
   tft.fillScreen(C.bg);
   uint16_t amber = rgb(255, 170, 40);
   const char *title = state == "listening" ? "Listening..." : state == "thinking" ? "Thinking..."
+                    : state == "looking" ? "Looking..."
                     : state == "error" ? "Hmm..." : "Volt";
   tft.fillCircle(20, 19, 7, state == "error" ? C.warn : amber);
   tft.setTextDatum(TL_DATUM);
