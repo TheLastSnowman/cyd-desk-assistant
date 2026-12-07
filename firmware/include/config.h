@@ -50,6 +50,11 @@
                                 // his laptop soon after something reports it's busy)
 #define PET_TAB_EVERY_SEC 10    // refresh while the Pet tab is open
 
+// "Hey Volt" (an optional XIAO ESP32-S3 Sense; see xiao/README.md). The PC shows what
+// was heard and Volt's answer on this screen; these only affect how it's shown.
+#define TALK_UI_PORT 8768       // UDP port the PC sends the conversation to (talk.py UI_PORT)
+#define TALK_HOLD_SEC 30        // an answer stays up this long (a tap closes it sooner)
+
 // Volt's weather outfits, in degrees F whatever WEATHER_FAHRENHEIT says. Tuned for a
 // mild coast where winter nights reach the 30s-40s and snow almost never falls, so
 // "cold" means a chilly foggy morning, not frost. Shift them for a colder climate.

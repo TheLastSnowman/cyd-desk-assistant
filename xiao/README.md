@@ -5,8 +5,8 @@ It listens for **"Hey Volt"** on the board, then streams what you say next to th
 listener on your PC (`pc/voice.py`), which turns it into text with Whisper. Nothing is
 sent anywhere until it hears the phrase, and nothing leaves your network.
 
-Status: the voice prompt reaches the PC as text. Answering it (a local model in Ollama,
-with the camera as a tool) and showing the answer on the display come next.
+Status: working end to end. The PC answers with a local model in Ollama and the answer
+shows on the display (`pc/talk.py`). Next: the camera, so you can ask what Volt sees.
 
 ## How it works
 
@@ -15,7 +15,9 @@ with the camera as a tool) and showing the answer on the display come next.
   how it sounds. Change `WAKE_PHRASE` in `main/audio.c` to use another one. If it
   triggers too rarely, lower `WAKE_THRESHOLD`; too often, raise it.
 - **End of speech** comes from ESP-SR's VADNet: about 0.8 s of quiet after you've spoken
-  ends the prompt. Prompts stop at 15 s.
+  ends the prompt. Prompts stop at 15 s. You can pause after "Hey Volt": less than
+  `WAKE_ONLY_MS` of speech before a pause counts as just the phrase, and it waits up to
+  5 s for the question.
 - **Nothing is clipped:** the stream starts 1.5 s before the phrase was recognised, so
   "Hey Volt what time is it" in one breath arrives whole. The PC strips the phrase.
 - **The PC is found by itself**, the way the display finds it (UDP discovery, answered

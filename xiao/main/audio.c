@@ -35,6 +35,9 @@ static const char *TAG = "audio";
 
 #define PREROLL_MS    1500     // audio sent from before the phrase was recognised
 #define MIN_SPEECH_MS 400      // speech needed after the phrase before silence can end it
+#define WAKE_ONLY_MS  1200     // less than this before a pause: that was just "Hey Volt"
+                               // (VADNet holds "speech" ~0.8 s past the phrase), so keep
+                               // listening for the question instead of ending
 #define LIMIT_MS      15000    // longest prompt
 #define NOTHING_MS    5000     // woke, but nobody spoke this long: give up
 
@@ -149,8 +152,8 @@ static void detect_task(void *arg) {
     s_ring_len = RATE * PREROLL_MS / 1000;
     s_ring = heap_caps_calloc(s_ring_len, sizeof(int16_t), MALLOC_CAP_SPIRAM);
 
-    bool listening = false;
-    int64_t started = 0;
+    bool listening = false, waited = false;
+    int64_t started = 0, wait_from = 0;
     int speech_ms = 0;
     while (true) {
         afe_fetch_result_t *r = s_afe->fetch(s_afe_data);
@@ -179,6 +182,7 @@ static void detect_task(void *arg) {
                 mn_fill = 0;
                 started = esp_timer_get_time();
                 speech_ms = 0;
+                waited = false;
                 if (!link_send_json('S', "{\"wake\":\"" WAKE_PHRASE "\",\"rate\":16000}")) {
                     ESP_LOGW(TAG, "not connected to the PC; prompt dropped");
                     listening = false;
@@ -191,12 +195,24 @@ static void detect_task(void *arg) {
 
         // Listening: stream until you've stopped talking.
         link_send('A', r->data, r->data_size);
-        if (r->vad_state == VAD_SPEECH) speech_ms += chunk_ms;
-        int elapsed = (esp_timer_get_time() - started) / 1000;
+        bool speech = r->vad_state == VAD_SPEECH;
+        if (speech) speech_ms += chunk_ms;
+        int64_t t = esp_timer_get_time();
+        int elapsed = (t - started) / 1000;        // since "Hey Volt"
+        int quiet = (t - wait_from) / 1000;        // since the pause after it, once waited
+        if (!waited && !speech && speech_ms < WAKE_ONLY_MS) {
+            // A pause straight after "Hey Volt": wait for the question. The audio keeps
+            // streaming, so the PC still gets "Hey Volt ... <question>" in one piece.
+            waited = true;
+            speech_ms = 0;
+            wait_from = t;
+            ESP_LOGI(TAG, "pause after the phrase; waiting for the question");
+            continue;
+        }
         const char *end = NULL;
-        if (speech_ms >= MIN_SPEECH_MS && r->vad_state == VAD_SILENCE) end = "silence";
+        if (speech_ms >= MIN_SPEECH_MS && !speech) end = "silence";
         else if (elapsed >= LIMIT_MS) end = "limit";
-        else if (speech_ms < MIN_SPEECH_MS && elapsed >= NOTHING_MS) end = "nothing";
+        else if (speech_ms < MIN_SPEECH_MS && (waited ? quiet : elapsed) >= NOTHING_MS) end = "nothing";
         if (end) {
             char msg[40];
             snprintf(msg, sizeof msg, "{\"reason\":\"%s\"}", end);

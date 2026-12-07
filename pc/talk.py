@@ -1,0 +1,248 @@
+"""Answering "Hey Volt" prompts, and showing the conversation on the display.
+
+voice.py hears the prompt; this module asks a local model in Ollama and pushes what is
+happening to the display as it happens:
+
+    listening   "Hey Volt" was heard; the XIAO is streaming
+    thinking    the PC has the words (q) and is asking the model
+    answer      the answer so far (a); "done" is true on the last one
+    idle        nothing to show (woke, but nobody spoke)
+    error       something failed; a says what
+
+Messages go to the display by UDP (port UI_PORT), so its loop just checks a socket and
+never waits on the PC:
+
+    VOLTUI1 <hmac> <json>     hmac = HMAC-SHA256(token, json), hex
+    json = {"seq": n, "state": ..., "q": "...", "a": "...", "done": bool}
+
+Each message carries the whole state, so a lost one is simply replaced by the next.
+The display ignores anything whose hmac is wrong or whose seq is older than one it has.
+The PC sends to the address the display last called the listener from, or broadcasts
+until it knows it.
+"""
+
+import hmac
+import json
+import logging
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+
+log = logging.getLogger("desk_listener.talk")
+
+UI_PORT = 8768
+MAX_ANSWER = 360          # characters; the display fits about this much
+PUSH_EVERY = 0.3          # seconds between partial-answer updates
+HISTORY_TURNS = 3         # earlier exchanges kept for follow-up questions...
+HISTORY_SECONDS = 300     # ...for this long after the last one
+
+SYSTEM = (
+    "You are Volt, a small robot dragon who lives on a desk as a desk assistant. "
+    "Your reply is shown as text on a tiny 320x240 screen, so answer in one to three short "
+    "sentences, at most 300 characters, in plain text: no markdown, lists, headings or emoji. "
+    "Get straight to the answer: no greeting, no sign-off, no offer of more help. "
+    "Be friendly and direct. The question was spoken and transcribed, so it may have small "
+    "mistakes; answer what was most likely meant. It is {now}."
+)
+
+
+# ---- pure helpers (tested) -----------------------------------------------------
+
+def encode_ui(token, msg):
+    """One display message: b"VOLTUI1 <hmac> <json>"."""
+    body = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
+    mac = hmac.new(token.encode(), body, "sha256").hexdigest()
+    return b"VOLTUI1 " + mac.encode() + b" " + body
+
+
+def decode_ui(token, packet):
+    """The message in a packet, or None if it is malformed or signed with another token."""
+    m = re.fullmatch(rb"VOLTUI1 ([0-9a-f]{64}) (.+)", packet, re.DOTALL)
+    if not m:
+        return None
+    want = hmac.new(token.encode(), m.group(2), "sha256").hexdigest()
+    if not hmac.compare_digest(m.group(1).decode(), want):
+        return None
+    try:
+        return json.loads(m.group(2))
+    except ValueError:
+        return None
+
+
+_ASCII = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
+                        "–": "-", "—": " - ", "…": "...", " ": " ",
+                        "°": " deg"})
+
+
+def ascii_safe(text):
+    """The display's fonts are ASCII: common punctuation is swapped for its plain
+    form, accents are dropped from letters, and anything else is left out."""
+    import unicodedata
+    text = text.translate(_ASCII)
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in text if 32 <= ord(c) < 127)
+
+
+def system_prompt(now=None):
+    t = time.localtime(now)
+    when = time.strftime("%A, %B %d, %Y, %I:%M %p", t).replace(" 0", " ")
+    return SYSTEM.format(now=when)
+
+
+def build_messages(history, question, now=None):
+    """The chat for Ollama: the system prompt, recent exchanges, the new question.
+    history is [(question, answer, time)], oldest first."""
+    now = time.time() if now is None else now
+    msgs = [{"role": "system", "content": system_prompt(now)}]
+    recent = [h for h in history if now - h[2] <= HISTORY_SECONDS][-HISTORY_TURNS:]
+    for q, a, _ in recent:
+        msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+    msgs.append({"role": "user", "content": question})
+    return msgs
+
+
+_MD = [(re.compile(r"\*\*|__|`+|^#+\s*|^\s*[-*•]\s+", re.M), ""),
+       (re.compile(r"\s+"), " ")]
+
+
+def tidy(text, limit=MAX_ANSWER):
+    """Plain text that fits the display: markdown stripped, whitespace collapsed, and
+    if too long, cut at the last sentence end (or word) before the limit, with "..."."""
+    for pat, rep in _MD:
+        text = pat.sub(rep, text)
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if end >= limit // 2:
+        return cut[:end + 1]
+    return cut[:cut.rfind(" ")].rstrip(",;:") + "..."
+
+
+# ---- Ollama -------------------------------------------------------------------
+
+def stream_chat(url, model, messages, keep_alive, timeout=120):
+    """Yield the answer's text in pieces as Ollama writes it."""
+    body = json.dumps({"model": model, "messages": messages, "stream": True,
+                       "keep_alive": keep_alive}).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/api/chat", body,
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for line in r:
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            if d.get("error"):
+                raise RuntimeError(d["error"])
+            piece = d.get("message", {}).get("content", "")
+            if piece:
+                yield piece
+            if d.get("done"):
+                return
+
+
+def warm_up(url, model, keep_alive):
+    """Load the model into memory without asking anything, so the answer starts sooner."""
+    body = json.dumps({"model": model, "keep_alive": keep_alive}).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/api/generate", body,
+                                 {"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=120).read()
+    except (OSError, ValueError) as e:
+        log.info("talk: warm-up failed: %s", e)
+
+
+# ---- the conversation ------------------------------------------------------------
+
+class Talk:
+    def __init__(self, token, cfg=None, sender=None, chat=stream_chat, clock=time.time):
+        cfg = cfg if isinstance(cfg, dict) else {}
+        self.token = token
+        self.model = cfg.get("model", "gemma3:12b")
+        self.ollama = cfg.get("ollama", "http://127.0.0.1:11434")
+        self.keep_alive = cfg.get("keep_alive", "30m")
+        self.ui_port = cfg.get("ui_port", UI_PORT)
+        self.display_ip = None          # set by the listener from the display's requests
+        self.history = []
+        self.chat = chat
+        self.clock = clock
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._busy = threading.Lock()   # one answer at a time
+        self._cancel = threading.Event()
+        self._sock = None
+        self._send = sender or self._udp_send
+        self.last = None
+
+    # display messages
+    def push(self, state, q="", a="", done=False):
+        with self._lock:
+            self._seq += 1
+            msg = {"seq": self._seq, "state": state, "q": ascii_safe(q)[:200], "a": ascii_safe(a),
+                   "done": done}
+        self.last = msg
+        try:
+            self._send(encode_ui(self.token, msg))
+        except OSError as e:
+            log.debug("talk: push failed: %s", e)
+
+    def _udp_send(self, packet):
+        if self._sock is None:
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if self.display_ip:
+            self._sock.sendto(packet, (self.display_ip, self.ui_port))
+        else:   # don't know the display yet: every device on the network gets it, only it can read it
+            self._sock.sendto(packet, ("255.255.255.255", self.ui_port))
+
+    # events from voice.py
+    def listening(self):
+        self._cancel.set()       # a new prompt replaces one still being answered
+        self.push("listening")
+        threading.Thread(target=warm_up, args=(self.ollama, self.model, self.keep_alive),
+                         name="ollama-warm", daemon=True).start()
+
+    def nothing(self):
+        self.push("idle")
+
+    def failed(self, message):
+        self.push("error", a=message, done=True)
+
+    def prompt(self, text, seconds=0.0):
+        threading.Thread(target=self.answer, args=(text,), name="answer", daemon=True).start()
+
+    def answer(self, question):
+        """Ask the model and stream its answer to the display. Returns the answer."""
+        with self._busy:
+            self._cancel.clear()
+            self.push("thinking", q=question)
+            t0 = self.clock()
+            text, last_push, first = "", 0.0, None
+            try:
+                for piece in self.chat(self.ollama, self.model,
+                                       build_messages(self.history, question, t0), self.keep_alive):
+                    if self._cancel.is_set():
+                        log.info("talk: answer to %r cut short by a new prompt", question)
+                        return None
+                    text += piece
+                    if first is None:
+                        first = self.clock() - t0
+                    if self.clock() - last_push >= PUSH_EVERY:
+                        self.push("answer", q=question, a=tidy(text))
+                        last_push = self.clock()
+            except (OSError, urllib.error.URLError, RuntimeError, ValueError) as e:
+                log.warning("talk: Ollama failed: %s", e)
+                self.failed("Couldn't reach the model on the PC. Is Ollama running?")
+                return None
+            answer = tidy(text) or "Hmm, I've got nothing for that one."
+            self.push("answer", q=question, a=answer, done=True)
+            now = self.clock()
+            self.history = [h for h in self.history if now - h[2] <= HISTORY_SECONDS][-HISTORY_TURNS + 1:]
+            self.history.append((question, answer, now))
+            log.info("talk: %r -> %r (first words %.1fs, all %.1fs)", question, answer,
+                     first or 0, now - t0)
+            return answer

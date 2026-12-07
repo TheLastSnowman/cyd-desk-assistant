@@ -3018,6 +3018,139 @@ static void updateBacklight() {
   setBacklight(night && !awake ? BRIGHT_NIGHT : BRIGHT_DAY);
 }
 
+// ---- "Hey Volt": the conversation screen -------------------------------------------
+// With the XIAO in the case (xiao/), the PC (pc/talk.py) sends signed UDP messages as a
+// prompt is heard and answered: listening, thinking (with what it heard), answer (growing
+// as the model writes, until done), idle (nothing was said) and error. Each one carries
+// the whole state, so only the newest matters. Checking for them costs the loop nothing,
+// and the screen takes over from whatever tab (or the idle face) was showing.
+namespace talk {
+WiFiUDP udp;
+bool open_ = false;     // socket bound
+bool active = false;    // the conversation screen is showing
+uint32_t lastSeq = 0, lastMsgMs = 0, closeAt = 0;
+String state, q, a;
+bool done = false;
+int answerY = 0;        // where the answer starts, for redrawing only it
+
+void begin() {
+  if (!open_) open_ = udp.begin(TALK_UI_PORT);
+}
+
+// Word-wrap s in font 2 from (x, y), width px wide, at most maxLines; "..." if cut.
+int wrap(const String &s, int x, int y, int width, int maxLines, uint16_t fg) {
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(fg, C.bg);
+  int n = s.length(), i = 0, lines = 0;
+  while (i < n && lines < maxLines) {
+    int end = i, lastSpace = -1;
+    while (end < n) {
+      if (s[end] == ' ') lastSpace = end;
+      if (tft.textWidth(s.substring(i, end + 1), 2) > width) break;
+      end++;
+    }
+    int cut = end >= n ? n : (lastSpace > i ? lastSpace : max(end, i + 1));
+    String line = s.substring(i, cut);
+    if (lines == maxLines - 1 && cut < n) {
+      while (line.length() && tft.textWidth(line + "...", 2) > width) line.remove(line.length() - 1);
+      line += "...";
+    }
+    tft.drawString(line, x, y, 2);
+    y += 18;
+    lines++;
+    i = cut;
+    while (i < n && s[i] == ' ') i++;
+  }
+  return y;
+}
+
+void drawAnswer() {
+  tft.fillRect(0, answerY, W, H - answerY, C.bg);
+  if (a.length()) wrap(a, 12, answerY, W - 24, (H - 6 - answerY) / 18, state == "error" ? C.warn : C.text);
+}
+
+void draw() {
+  tft.fillScreen(C.bg);
+  uint16_t amber = rgb(255, 170, 40);
+  const char *title = state == "listening" ? "Listening..." : state == "thinking" ? "Thinking..."
+                    : state == "error" ? "Hmm..." : "Volt";
+  tft.fillCircle(20, 19, 7, state == "error" ? C.warn : amber);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(C.text, C.bg);
+  tft.drawString(title, 36, 7, 4);
+  int y = 46;
+  if (q.length()) y = wrap(String("\"") + q + "\"", 12, y, W - 24, 3, C.dim) + 8;
+  answerY = y;
+  if (state == "listening") centerText("Go ahead, I'm listening.", W / 2, 110, 2, C.dim, C.bg);
+  else drawAnswer();
+}
+
+void show() {
+  if (!active) {
+    if (face::active) face::stop();
+    active = true;
+    lastTouchMs = millis();   // wake the backlight, as a tap would
+    updateBacklight();
+  }
+}
+
+void close() {
+  active = false;
+  tft.fillScreen(C.bg);
+  drawScreen();
+}
+
+// Take the newest valid message, if any arrived. A PC restart starts seq over, so after
+// a quiet spell any seq is accepted again.
+void poll() {
+  if (!open_) return;
+  static char buf[1500];
+  JsonDocument doc;
+  bool got = false;
+  int len;
+  while ((len = udp.parsePacket()) > 0) {
+    len = udp.read(buf, sizeof buf - 1);
+    if (len < 8 + 64 + 3) continue;
+    buf[len] = 0;
+    if (strncmp(buf, "VOLTUI1 ", 8) != 0 || buf[8 + 64] != ' ') continue;
+    const char *json = buf + 8 + 64 + 1;
+    char want[65];
+    hmacHex(json, want);
+    uint8_t diff = 0;
+    for (int i = 0; i < 64; i++) diff |= buf[8 + i] ^ want[i];
+    if (diff) continue;   // not signed with our token
+    JsonDocument d;
+    if (deserializeJson(d, json)) continue;
+    uint32_t seq = d["seq"] | 0;
+    if (seq <= lastSeq && millis() - lastMsgMs < 20000) continue;   // stale or replayed
+    lastSeq = seq;
+    lastMsgMs = millis();
+    doc = d;
+    got = true;
+  }
+  if (!got) return;
+  String st = doc["state"] | "";
+  String nq = doc["q"] | "";
+  if (st == "idle") {
+    if (active) close();
+    return;
+  }
+  bool onlyAnswer = active && st == state && nq == q;
+  state = st;
+  q = nq;
+  a = doc["a"] | "";
+  done = doc["done"] | false;
+  show();
+  if (onlyAnswer) drawAnswer();
+  else draw();
+  closeAt = millis() + (done ? TALK_HOLD_SEC * 1000UL : 45000UL);   // a stuck "thinking" gives up
+}
+
+void step() {
+  if (active && (int32_t)(millis() - closeAt) >= 0) close();
+}
+}  // namespace talk
+
 static void handleTap(int x, int y) {
   if (y >= TAB_Y) {
     Screen want = TABS[min(TAB_COUNT - 1, x / (W / TAB_COUNT))];
@@ -3201,7 +3334,9 @@ void loop() {
     bool wasDim = backlightLevel < BRIGHT_DAY;
     lastTouchMs = now;
     updateBacklight();
-    if (face::active) {  // any tap leaves the face and shows the clock again
+    if (talk::active) {  // a tap closes the conversation
+      talk::close();
+    } else if (face::active) {  // any tap leaves the face and shows the clock again
       face::stop();
       tft.fillScreen(C.bg);
       drawScreen();
@@ -3215,8 +3350,15 @@ void loop() {
   wl_status_t ws = WiFi.status();
   if (ws != lastWifi) {
     lastWifi = ws;
-    if (ws == WL_CONNECTED) { nextWeather = now; nextButtons = now; needDiscover = true; nextDiscover = now; }
-    if (screen == SCR_CLOCK && clockSub == CLK_WEATHER && !face::active) drawClock();
+    if (ws == WL_CONNECTED) { nextWeather = now; nextButtons = now; needDiscover = true; nextDiscover = now; talk::begin(); }
+    if (screen == SCR_CLOCK && clockSub == CLK_WEATHER && !face::active && !talk::active) drawClock();
+  }
+
+  talk::poll();
+  if (talk::active) {   // the conversation has the screen; the rest waits
+    talk::step();
+    delay(15);
+    return;
   }
 
   // clock: redraw when the minute changes

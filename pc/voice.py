@@ -177,6 +177,9 @@ class VoiceHub:
     def __init__(self, transcriber, on_prompt=None):
         self.transcriber = transcriber
         self.on_prompt = on_prompt       # called with (text, seconds) from the link's thread
+        self.on_listen = None            # "Hey Volt" heard; audio is coming
+        self.on_idle = None              # woke, but nothing worth answering was said
+        self.on_error = None             # called with a message for the display
         self.connected = None            # address of the XIAO, or None
         self.last = None                 # {"text", "at", "audio_s", "stt_s"} of the last prompt
         self._send = None
@@ -206,6 +209,7 @@ class VoiceHub:
     def heard(self, utt):
         """Transcribe a finished utterance and pass the prompt on."""
         if utt.seconds < 0.3:
+            self._call(self.on_idle)
             return None
         t = time.monotonic()
         try:
@@ -213,6 +217,7 @@ class VoiceHub:
         except Exception as e:   # missing faster-whisper, a bad model name, ...
             log.warning("voice: transcription failed: %s", e)
             self.send("T", {"kind": "error", "text": "Couldn't transcribe that"})
+            self._call(self.on_error, "Couldn't make out the words (Whisper failed on the PC).")
             return None
         stt = time.monotonic() - t
         text = strip_wake(raw)
@@ -220,9 +225,25 @@ class VoiceHub:
         self.last = {"text": text, "at": time.time(), "audio_s": round(utt.seconds, 1),
                      "stt_s": round(stt, 2)}
         self.send("T", {"kind": "heard", "text": text})
-        if text and self.on_prompt:
-            self.on_prompt(text, utt.seconds)
+        if text:
+            self._call(self.on_prompt, text, utt.seconds)
+        else:
+            self._call(self.on_idle)
         return text
+
+    def listening(self):
+        self._call(self.on_listen)
+
+    def nothing(self):
+        self._call(self.on_idle)
+
+    @staticmethod
+    def _call(fn, *args):
+        if fn:
+            try:
+                fn(*args)
+            except Exception:   # a display or model problem must not drop the voice link
+                log.exception("voice: callback failed")
 
     def view(self):
         return {"ok": True, "connected": self.connected is not None, "last": self.last}
@@ -276,6 +297,7 @@ def make_voice_handler(token, hub):
                         elif kind == "S":
                             info = parse_json(payload)
                             utt = Utterance(info.get("rate", RATE), info.get("wake", ""))
+                            hub.listening()
                         elif kind == "A" and utt is not None:
                             utt.add(payload)
                         elif kind == "E" and utt is not None:
@@ -283,6 +305,7 @@ def make_voice_handler(token, hub):
                             done, utt = utt, None
                             if reason == "nothing":
                                 log.info("voice: woke but heard nothing")
+                                hub.nothing()
                                 continue
                             hub.heard(done)
             except (OSError, ProtocolError) as e:

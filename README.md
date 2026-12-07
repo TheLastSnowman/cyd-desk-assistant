@@ -17,7 +17,7 @@ pc/examples/  the author's own buttons (VR on/off, LangChat) as worked examples
 xiao/       ESP-IDF project for an optional XIAO ESP32-S3 Sense: "Hey Volt" voice prompts
 ```
 
-**Voice (optional, in progress):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC. Answers aren't wired up yet. See [Voice](#voice) and `xiao/README.md`.
+**Voice (optional, in progress):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC, asks a local model in Ollama, and shows the answer on the display as it is written. See [Voice](#voice) and `xiao/README.md`.
 
 **What you need:** the two-USB CYD (ESP32-2432S028R with ST7789), [PlatformIO](https://platformio.org/), and a **Windows** PC on the same network running Python 3. The listener uses Windows-only pieces (the registry, `tasklist`, scheduled tasks, Windows services), so the PC, Pet and Usage tabs need Windows; the clock and weather work without a PC at all.
 
@@ -151,6 +151,15 @@ Optional, in `desk_config.json`:
 - `words`: names Whisper should expect, so it spells them right ("Volt" is always included).
 - `port`: the voice link's TCP port (8767). `"voice": false` turns the link off.
 
+`pc/talk.py` answers. It sends the question, with the last few exchanges (up to five minutes old) so follow-ups work, to a local model in [Ollama](https://ollama.com) and streams the answer to the display. The display shows "Listening..." when it hears "Hey Volt", then your question and the answer as it comes in, and goes back to what it was showing 30 seconds after the answer (or at a tap). The listener sends these as signed UDP messages to port 8768, to the address the display last called from (broadcast until it has called). The model loads as soon as "Hey Volt" is heard, so it's usually ready by the time you finish asking; with `gemma3:12b` a warm answer takes about a second.
+
+More keys in the same `"voice"` object:
+
+- `model`: the Ollama model (default `gemma3:12b`). It's told it's Volt and to keep answers to a few sentences.
+- `ollama`: Ollama's address (default `http://127.0.0.1:11434`).
+- `keep_alive`: how long Ollama keeps the model loaded after an answer (default `30m`).
+- `ui_port`: the display's UDP port for answers (8768; change `TALK_UI_PORT` in `firmware/include/config.h` to match).
+
 ### Claude usage
 
 `GET /api/usage` combines the sources below. Each dial takes the freshest source that has its number, and greys out after 30 minutes without an update.
@@ -260,6 +269,7 @@ python test_langchat_activity.py
 python test_leveldb_lite.py
 python test_claude_oauth.py
 python test_voice.py
+python test_talk.py
 ```
 
 ## Licence

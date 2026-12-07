@@ -457,6 +457,8 @@ def make_handler(desk, token, pet=None):
         def _authorized(self):
             given = self.headers.get("X-Token", "")
             if hmac.compare_digest(given.encode(), token.encode()):
+                if TALK and not self.path.startswith("/api/voice"):   # that one is the XIAO
+                    TALK.display_ip = self.client_address[0]
                 return True
             log.warning("bad token from %s", self.address_string())
             self._send(401, {"ok": False, "message": "bad token"})
@@ -556,10 +558,12 @@ from pet import Pet
 from sysstats import SysMonitor
 import radar
 import voice
+import talk
 
 STATS = None      # SysMonitor, started by main()
 RADAR = None      # radar.Radar unless "radar": false in the config
 VOICE = None      # voice.VoiceHub unless "voice": false (or its port is taken)
+TALK = None       # talk.Talk: answers voice prompts and shows them on the display
 
 USAGE_STALE_SECONDS = 1800
 STATUSLINE_PAYLOAD = Path.home() / ".claude" / "statusline-payload.json"
@@ -883,6 +887,11 @@ def main(argv):
         return 0
     threading.Thread(target=STATS.run, daemon=True).start()
     VOICE = voice.start(cfg["token"], cfg.get("voice", {}))
+    if VOICE:
+        global TALK
+        TALK = talk.Talk(cfg["token"], cfg.get("voice", {}))
+        VOICE.on_listen, VOICE.on_idle = TALK.listening, TALK.nothing
+        VOICE.on_prompt, VOICE.on_error = TALK.prompt, TALK.failed
     threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()
     if cfg.get("account_usage", True):
         global ACCOUNT
