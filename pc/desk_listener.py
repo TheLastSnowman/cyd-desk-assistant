@@ -23,7 +23,8 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  Volt the desk pet; see pet.py. "pet": false in the config
                                  turns it off, {"name": ..., "night": [22, 7]} adjusts it
     GET  /api/stats           -> {"ok", "cpu", "cores", "history": [cpu %...], "uptime",
-                                  "ram": {"pct", "used_gb", "total_gb"} | null, "disk": {...} | null}
+                                  "ram": {"pct", "used_gb", "total_gb"} | null, "disk": {...} | null,
+                                  "gpu": {"pct", "vram_used_gb", "vram_total_gb"} | null}
                                  this PC's load, for the display's PC > Monitor tab (sysstats.py)
     GET  /api/radar?lat=&lon=&view=local|regional
                               -> {"ok", "view", "frames": [{"time"}]}   the last hour of radar

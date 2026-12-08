@@ -4,7 +4,7 @@
 //   Usage tab     - Claude 5-hour and weekly limits, from pc/desk_listener.py
 //   Clock tab     - two sub-tabs: Weather (clock + forecast) and Radar (the last hour of rain
 //                   radar around WEATHER_LAT/LON, built by pc/radar.py)
-//   PC tab        - two sub-tabs: Monitor (this PC's CPU / RAM load) and Controls (buttons),
+//   PC tab        - two sub-tabs: Monitor (this PC's CPU / GPU / RAM load) and Controls (buttons),
 //                   both served by pc/desk_listener.py on your PC
 //   Pet tab       - Volt, a little robot dragon whose needs are kept by pc/pet.py.
 //                   Volt is also the idle screen (PET_IDLE in config.h).
@@ -144,8 +144,9 @@ static const int STATS_HIST = 60;
 struct Stats {
   bool ok = false;
   char msg[48] = "";
-  int cpu = -1, cores = 0, ramPct = -1, diskPct = -1;
+  int cpu = -1, cores = 0, ramPct = -1, diskPct = -1, gpuPct = -1;
   float ramUsed = 0, ramTotal = 0, diskUsed = 0, diskTotal = 0;
+  float vramUsed = -1, vramTotal = -1;   // GB; -1 = not reported
   long uptime = -1;
   uint8_t hist[STATS_HIST];
   int histN = 0;
@@ -502,6 +503,10 @@ static void fetchStats() {
   stats.diskPct = disk.isNull() ? -1 : constrain(disk["pct"] | 0, 0, 100);
   stats.diskUsed = disk["used_gb"] | 0.0f;
   stats.diskTotal = disk["total_gb"] | 0.0f;
+  JsonVariant gpu = doc["gpu"];   // null when the PC has no GPU counters
+  stats.gpuPct = gpu.isNull() || gpu["pct"].isNull() ? -1 : constrain(gpu["pct"] | 0, 0, 100);
+  stats.vramUsed = gpu.isNull() || gpu["vram_used_gb"].isNull() ? -1 : (gpu["vram_used_gb"] | 0.0f);
+  stats.vramTotal = gpu.isNull() || gpu["vram_total_gb"].isNull() ? -1 : (gpu["vram_total_gb"] | 0.0f);
   stats.histN = 0;
   JsonArray h = doc["history"].as<JsonArray>();
   int skip = max(0, (int)h.size() - STATS_HIST);   // keep the newest
@@ -1224,9 +1229,10 @@ static void drawPcTabs() { drawSubTabs("Monitor", "Controls", pcSub); }
 static uint16_t loadColor(int pct) { return pct >= 85 ? C.warn : pct >= 60 ? C.busy : C.on; }
 
 // A dial like the Usage tab's, redrawn in place (no clear first, so it doesn't flicker
-// at the Monitor's refresh rate). pct < 0 draws it empty with "--".
+// at the Monitor's refresh rate). pct < 0 draws it empty with "--". Three sit side by
+// side, W / 3 apart, so the dial and the line under it stay inside that column.
 static void drawGauge(int cx, const char *label, int pct, const char *sub) {
-  const int cy = 50, r = 46, ir = 36;
+  const int cy = 50, r = 40, ir = 31;
   char buf[12];
   if (pct < 0) {
     tft.drawSmoothArc(cx, cy, r, ir, 60, 300, C.panel, C.bg, true);
@@ -1241,7 +1247,7 @@ static void drawGauge(int cx, const char *label, int pct, const char *sub) {
   centerText(buf, cx, cy - 12, 4, pct < 0 ? C.dim : C.text, C.bg);
   tft.setTextPadding(0);
   centerText(label, cx, cy + 14, 2, C.dim, C.bg);
-  tft.setTextPadding(150);
+  tft.setTextPadding(W / 3 - 4);
   centerText(sub, cx, 84, 2, C.text, C.bg);
   tft.setTextPadding(0);
 }
@@ -1268,13 +1274,18 @@ static void drawMonitor(bool full) {
     return;
   }
   if (full) tft.fillRect(0, 0, W, SUB_Y, C.bg);
-  char a[32], b[40];
+  char a[32], b[40], g[32];
   if (stats.cores > 0) snprintf(a, sizeof a, "%d threads", stats.cores);
   else a[0] = 0;
-  if (stats.ramPct >= 0) snprintf(b, sizeof b, "%.1f / %.0f GB", stats.ramUsed, stats.ramTotal);
+  if (stats.ramPct >= 0) snprintf(b, sizeof b, "%.1f/%.0f GB", stats.ramUsed, stats.ramTotal);
   else strcpy(b, "not reported");
-  drawGauge(W / 4, "CPU", stats.cpu, a);
-  drawGauge(3 * W / 4, "RAM", stats.ramPct, b);
+  if (stats.vramUsed >= 0 && stats.vramTotal > 0)
+    snprintf(g, sizeof g, "%.1f/%.0f GB", stats.vramUsed, stats.vramTotal);
+  else if (stats.vramUsed >= 0) snprintf(g, sizeof g, "%.1f GB VRAM", stats.vramUsed);
+  else strcpy(g, stats.gpuPct >= 0 ? "" : "not reported");
+  drawGauge(W / 6, "CPU", stats.cpu, a);
+  drawGauge(W / 2, "GPU", stats.gpuPct, g);
+  drawGauge(5 * W / 6, "RAM", stats.ramPct, b);
   tft.setTextColor(C.dim, C.bg);
   tft.drawString("CPU, last 2 minutes", 10, 108, 1);
   drawCpuGraph();
