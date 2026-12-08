@@ -5,7 +5,9 @@ The XIAO checks a frame every couple of seconds with two detectors, faces and pe
 frame never leaves the board. Either one counts as a sighting. The detectors miss a lot,
 so one sighting is enough to count you as here, and you only count as gone after
 AWAY_AFTER seconds without one. The view's face_pct / person_pct show how often each
-saw you lately, to tune them by.
+saw you lately, to tune them by, and view(since=t) adds the raw scores of every check
+since t (as [face score, person score]), to pick min_score and min_person from: sit
+at the desk for a few minutes, then leave for a few, and compare the two.
 
     present   seen in the last AWAY_AFTER seconds
     away      not seen for longer than that (left_at = when you were last seen)
@@ -56,7 +58,8 @@ class Presence:
         self.left_at = None         # when you were last seen before going away
         self.arrived_at = None      # the latest arrival...
         self.away_for = None        # ...and how long you'd been gone (None: first sighting)
-        self.checks = []            # [(time, face seen, person seen)] within RATE_WINDOW
+        self.checks = []            # [(time, face seen, person seen, [face, person score])]
+                                    # within RATE_WINDOW
         self._lock = threading.Lock()
 
     def _settle(self, now):
@@ -70,16 +73,17 @@ class Presence:
         info = info if isinstance(info, dict) else {}
         face = _hit(info.get("faces"), info.get("score"), self.min_score)
         person = _hit(info.get("people"), info.get("pscore"), self.min_person)
-        self.faces(face, person, now)
+        num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+        self.faces(face, person, now, [num(info.get("score")), num(info.get("pscore"))])
 
-    def faces(self, face, person=False, now=None):
+    def faces(self, face, person=False, now=None, scores=None):
         """One presence check, already judged: was a face seen, was a person seen."""
         now = self.clock() if now is None else now
         seen = face or person
         with self._lock:
             self._settle(now)
             self.last_check = now
-            self.checks = [c for c in self.checks if now - c[0] <= RATE_WINDOW] + [(now, face, person)]
+            self.checks = [c for c in self.checks if now - c[0] <= RATE_WINDOW] + [(now, face, person, scores)]
             if not seen:
                 return
             if self.present_since is None:     # an arrival
@@ -87,7 +91,7 @@ class Presence:
                 self.away_for = now - self.left_at if self.left_at is not None else None
             self.last_seen = now
 
-    def view(self, now=None):
+    def view(self, now=None, since=None):
         now = self.clock() if now is None else now
         with self._lock:
             self._settle(now)
@@ -97,6 +101,8 @@ class Presence:
                    "break_after": self.break_after, "checks": len(recent),
                    "seen_pct": round(100 * sum(c[1] or c[2] for c in recent) / len(recent)) if recent else None,
                    "face_pct": pct(1), "person_pct": pct(2)}
+            if since is not None:
+                out["scores"] = [c[3] for c in recent if c[0] >= since and c[3] is not None]
             if self.last_check is None or now - self.last_check > STALE:
                 out["state"] = "unknown"
             elif self.present_since is not None:

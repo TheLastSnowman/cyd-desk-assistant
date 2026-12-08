@@ -38,7 +38,9 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
     GET  /api/voice/photo     -> a JPEG from the XIAO's camera, taken now (503 if none);
                                  ?view=face: what its face detector sees, for checking presence
     GET  /api/presence        -> {"ok", "state": present|away|unknown, "sitting_s" | "away_s",
-                                  "arrived_at", "away_for", "seen_pct", "checks"}
+                                  "arrived_at", "away_for", "seen_pct", "face_pct", "person_pct",
+                                  "checks"}; ?since=<unix time> adds "scores": [[face, person], ...],
+                                  the raw scores of each check since then (last 10 min at most)
                                  the XIAO's voice link (voice.py): it asks here for the TCP port,
                                  then streams "Hey Volt" prompts to it. "voice": false turns it off
     GET  /health              -> {"ok": true}   (no token; for a quick reachability test)
@@ -506,9 +508,14 @@ def make_handler(desk, token, pet=None):
                     self._send(200, dict(VOICE.view(), port=VOICE.port) if VOICE
                                else {"ok": False, "message": "Voice is off on the PC"})
                 return
-            if self.path == "/api/presence":
+            if path == "/api/presence":   # ?since=<unix time>: add the raw scores since then
                 if self._authorized():
-                    self._send(200, PRESENCE.view() if PRESENCE
+                    since = urllib.parse.parse_qs(query).get("since", [None])[0]
+                    try:
+                        since = float(since) if since is not None else None
+                    except ValueError:
+                        since = None
+                    self._send(200, PRESENCE.view(since=since) if PRESENCE
                                else {"ok": False, "message": "No presence: needs the XIAO (voice on)"})
                 return
             if path == "/api/voice/photo":   # a photo from the XIAO's camera, to check it

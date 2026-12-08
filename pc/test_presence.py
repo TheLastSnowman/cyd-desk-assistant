@@ -94,6 +94,16 @@ def test_people_count_too():
     assert p.view(4)["seen_pct"] == 67 and p.view(4)["face_pct"] == 33
 
 
+def test_raw_scores_since():
+    p = make()
+    p.check({"faces": 0, "score": 0.0, "people": 1, "pscore": 0.4}, now=0)
+    p.check({"faces": 1, "score": 0.7, "people": 1, "pscore": 0.8}, now=2)
+    p.check({"faces": None, "score": "x", "pscore": True}, now=4)      # junk counts as 0
+    assert "scores" not in p.view(4)
+    assert p.view(4, since=2)["scores"] == [[0.7, 0.8], [0, 0]]
+    assert p.view(4, since=0)["scores"][0] == [0.0, 0.4]
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

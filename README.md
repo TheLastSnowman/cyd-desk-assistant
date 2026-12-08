@@ -175,7 +175,8 @@ Optional, in `desk_config.json`:
 
 - `away_after`: seconds without a sighting before you count as gone (180).
 - `break_after`: seconds at the desk before Volt suggests a break (3600).
-- `min_score`, `min_person`: the lowest face and person scores that count. In testing, a person scored 0.55-0.8 at the desk; with nobody there, things in the room scored up to about 0.5.
+- `min_score`, `min_person`: the lowest face and person scores that count. In one test with the XIAO in the case, 5 minutes of working at the desk gave a person score of 0.6 or more in 13% of checks (the median was 0.36); 5 minutes of empty desk, lights on, never scored above 0.39. 13% is plenty, since one sighting in three minutes keeps you present, so the defaults leave a margin. The face detector hardly ever fires while you look at your monitor rather than at Volt. A lower `min_person` notices you sooner when you sit down, at the risk of mistaking the room for you.
+- To tune them for your room: `GET /api/presence?since=<unix time>` adds the raw `[face, person]` scores of every check since then (up to 10 minutes back). Fetch it after a few minutes at the desk and again after a few minutes away, and set each minimum above the highest score the empty desk produced.
 - `"presence": false` turns it off.
 
 `GET /api/presence` (with the token) shows the state, how long you've been sitting or away, and `face_pct` / `person_pct`: how often each detector saw you over the last 10 minutes, to tune by. `GET /api/voice/photo?view=face` shows the image the detectors run on.
