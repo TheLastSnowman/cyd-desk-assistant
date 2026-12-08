@@ -65,6 +65,10 @@ added needs `flash` once (not `app-flash`): the partition layout changed.
 **Unplug the display's cable from the XIAO while its USB is connected**, so the CYD's
 5 V and the USB's 5 V never meet. Once it is in the case it is powered from the CYD.
 
+**Use a strong USB power supply for the CYD** (2 A or more, with a short cable). The XIAO
+draws its power through the CYD, and its bursts of current (Wi-Fi, the camera) sag a weak
+supply enough to make the display's backlight flicker.
+
 ## Tuning
 
 `idf.py monitor` prints the microphone's peak level every 10 s. Talking at a normal
