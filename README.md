@@ -17,9 +17,17 @@ pc/examples/  the author's own buttons (VR on/off, LangChat) as worked examples
 xiao/       ESP-IDF project for an optional XIAO ESP32-S3 Sense: "Hey Volt" voice prompts
 ```
 
-**Voice (optional, in progress):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC, asks a local model in Ollama, and shows the answer on the display as it is written. Ask about what's in front of it ("what am I holding?") and it takes a photo with the XIAO's camera to answer. See [Voice](#voice) and `xiao/README.md`.
+**Voice, camera and presence (optional):** with a Seeed XIAO ESP32-S3 Sense in the case, say "Hey Volt" and a question. The XIAO recognises the phrase on its own and only then streams what you say to the listener, which writes it down with Whisper on the PC, asks a local model in Ollama, and shows the answer on the display as it is written. Ask about what's in front of it ("what am I holding?") and it takes a photo with the XIAO's camera to answer. It also lets Volt notice when you're at the desk (see [Presence](#presence)). See [Voice](#voice) and `xiao/README.md`. **Everything else works without it:** the display, the PC listener and Volt need nothing from the XIAO.
 
-**What you need:** the two-USB CYD (ESP32-2432S028R with ST7789), [PlatformIO](https://platformio.org/), and a **Windows** PC on the same network running Python 3. The listener uses Windows-only pieces (the registry, `tasklist`, scheduled tasks, Windows services), so the PC, Pet and Usage tabs need Windows; the clock and weather work without a PC at all.
+**What you need:**
+
+- The two-USB CYD (ESP32-2432S028R with an ST7789 panel). The single micro-USB board works too, with `-e cyd` below, but the case is made for the two-USB one.
+- [PlatformIO](https://platformio.org/), to build the firmware.
+- A **Windows** PC on the same network, running Python 3. The listener uses Windows-only pieces (the registry, `tasklist`, scheduled tasks, Windows services), so the PC, Pet and Usage tabs need Windows. The clock and weather work without a PC at all.
+- A USB power supply of 2 A or more for the CYD. A weak one makes the screen flicker once a XIAO is fitted.
+- Optional: the [Volt case](#case), and a XIAO ESP32-S3 Sense for voice.
+
+**Getting started:** flash the [firmware](#firmware), start the [PC listener](#pc-listener), then build the [case](#case). Each step works on its own: the display shows the clock and weather as soon as it's flashed.
 
 ## Firmware
 
@@ -40,7 +48,7 @@ xiao/       ESP-IDF project for an optional XIAO ESP32-S3 Sense: "Hey Volt" voic
 
 ## Case
 
-A 3D-printable Volt case for the CYD is shared separately from this repo.
+A 3D-printable case shaped like Volt, for the two-USB CYD and an optional XIAO, is in its own repository, [volt-case](https://github.com/TheLastSnowman/volt-case), and on MakerWorld. It comes in two versions: on a base with a tilting hinge, or standing on a fold-out kickstand. Its **assembly guide** (`guide/assembly-guide.pdf` there) walks through printing, fitting the boards, wiring the XIAO to the CYD, and closing it up.
 
 ## PC listener
 
@@ -149,7 +157,7 @@ Optional, in `desk_config.json`:
 
 - `whisper_model`: `tiny`, `base` (default) or `small`; bigger is more accurate and slower.
 - `words`: names Whisper should expect, so it spells them right ("Volt" is always included).
-- `port`: the voice link's TCP port (8767). `"voice": false` turns the link off.
+- `port`: the voice link's TCP port (8767). `"voice": false` turns the link off. **Without a XIAO**, either leave faster-whisper uninstalled or set `"voice": false`, so the listener doesn't load Whisper for nothing.
 
 `pc/talk.py` answers. It sends the question, with the last few exchanges (up to five minutes old) so follow-ups work, to a local model in [Ollama](https://ollama.com) and streams the answer to the display. The display shows "Listening..." when it hears "Hey Volt", then your question and the answer as it comes in, and goes back to what it was showing 30 seconds after the answer (or at a tap). The listener sends these as signed UDP messages to port 8768, to the address the display last called from (broadcast until it has called). The model loads as soon as "Hey Volt" is heard, so it's usually ready by the time you finish asking; with `gemma4:12b` a warm answer takes under a second.
 
@@ -201,7 +209,7 @@ The other sources are files that Claude Code and Claude Desktop have already wri
 | Claude Desktop's Local Storage (`Claude-Data\*\Local Storage\leveldb`) | 5-hour % with reset time | Rewritten as you use the app. Desktop deletes the record when there is no current 5-hour window |
 | Claude Desktop's `plan-usage-history.json` | 5-hour and weekly %, no reset times | Only occasional samples, so it's often marked stale |
 
-- **Status line:** add this right after `input=$(cat)` in the script that `statusLine` in `~/.claude/settings.json` runs. This PC's `statusline-command.sh` already has it:
+- **Status line:** add this right after `input=$(cat)` in the script that `statusLine` in `~/.claude/settings.json` runs.:
 
   ```bash
   printf '%s' "$input" > "$HOME/.claude/statusline-payload.json.tmp" 2>/dev/null &&
@@ -220,11 +228,22 @@ Volt's needs live on the PC in `pc/pet_state.json` (gitignored), kept by `pc/pet
 | Battery | −6 | −2 | Charge fills it to 100%; Play costs 10, and needs at least 15 |
 | Fun | −8 | 0 | Play +10, plus 4 per spark caught (40 at most); Pet +8 |
 
-Its mood, in priority order: **gaming** whenever you're playing a game on the PC: Volt holds a controller with its buttons lighting up, eyes tracking the action, and now and then cheers with sparkles, with a note like *Playing WARDOGS with you*. It plays along even past bedtime, and while you play his Fun rises instead of falling (+30 an hour) and every 20 minutes earns an XP (inside the daily cap). See [Games](#games) for how it knows. Then **working** while something on the PC has said it's busy (see [Busy](#busy-volts-working-mood)): Volt sits behind a little laptop, wings tapping the keys, eyes reading the screen, 1s and 0s drifting up, with its note, such as *Rendering video*. (The examples also show watching an AI agent's task log for this.) Then **sleepy** at night. With the XIAO's camera in the case (see [Presence](#presence)): **happy** for 90 seconds when you come back to the desk (*Welcome back! Away 42 min*), and **sleepy** while you're away (*Napping till you're back (25 min)*). Then **hungry** (a flat-battery thought bubble) when Battery is under 20; **happy** for 20 seconds after you look after it, or for 90 seconds after any Controls button turns on (*Spotify is on!*); **idle** with a nudge after an hour at the desk without a break (*You've sat 1 h 5 min: stretch break?*, presence again); **nervous** (darting eyes, a sweat drop) while a Claude usage dial is at 80% or more; **sad** when Fun is under 20; **happy** when every need is 70 or more; otherwise **idle**. The reason shows as a line of text, such as *Battery low: tap Charge*.
+Its mood, in priority order (the first that applies wins):
 
-The display dresses Volt for the weather on its own:
+1. **Gaming**, whenever you're playing a game on the PC. Volt holds a controller with its buttons lighting up, eyes tracking the action, and now and then cheers with sparkles, with a note like *Playing WARDOGS with you*. It plays along even past bedtime, and while you play his Fun rises instead of falling (+30 an hour) and every 20 minutes earns an XP (inside the daily cap). See [Games](#games) for how it knows.
+2. **Working**, while something on the PC has said it's busy (see [Busy](#busy-volts-working-mood)). Volt sits behind a little laptop, wings tapping the keys, eyes reading the screen, 1s and 0s drifting up, with its note, such as *Rendering video*.
+3. **Sleepy** at night.
+4. With the XIAO's camera (see [Presence](#presence)): **happy** for 90 seconds when you come back to the desk (*Welcome back! Away 42 min*), and **sleepy** while you're away (*Napping till you're back (25 min)*). Without a XIAO these never happen.
+5. **Hungry** (a flat-battery thought bubble) when Battery is under 20.
+6. **Happy** for 20 seconds after you look after it, or for 90 seconds after any Controls button turns on (*Spotify is on!*).
+7. **Idle** with a nudge after an hour at the desk without a break (*You've sat 1 h 5 min: stretch break?*). This needs the XIAO too.
+8. **Nervous** (darting eyes, a sweat drop) while a Claude usage dial is at 80% or more.
+9. **Sad** when Fun is under 20.
+10. **Happy** when every need is 70 or more; otherwise **idle**.
 
-The thresholds are in `config.h` in °F, tuned for a mild coastal climate, where "cold" is a chilly foggy morning rather than frost; adjust them for yours:
+The reason shows as a line of text, such as *Battery low: tap Charge*.
+
+The display dresses Volt for the weather on its own. The thresholds are in `config.h` in °F, tuned for a mild coastal climate, where "cold" is a chilly foggy morning rather than frost; adjust them for yours:
 
 - **Below 55 °F (`CHILLY_F`):** a knitted beanie with the antennae poking out, and a matching scarf.
 - **Below 47 °F (`COLD_F`):** a steaming mug of hot cocoa beside him too.
@@ -279,19 +298,11 @@ Volt's body is ASCII pixel art in `firmware/include/volt_sprite.h`, generated by
 
 ### Tests
 
+Each test file runs on its own with plain Python, no test framework needed. To run them all:
+
 ```powershell
 cd pc
-python test_desk_listener.py
-python test_pet.py
-python test_games.py
-python test_sysstats.py
-python test_radar.py
-python test_langchat_activity.py
-python test_leveldb_lite.py
-python test_claude_oauth.py
-python test_voice.py
-python test_talk.py
-python test_presence.py
+Get-ChildItem test_*.py | ForEach-Object { python $_.Name }
 ```
 
 ## Licence

@@ -5,6 +5,9 @@ It listens for **"Hey Volt"** on the board, then streams what you say next to th
 listener on your PC (`pc/voice.py`), which turns it into text with Whisper. Nothing is
 sent anywhere until it hears the phrase, and nothing leaves your network.
 
+**It's optional.** The display, the PC listener and Volt all work without it; it adds voice
+questions, the camera and presence.
+
 Status: working end to end. The PC answers with a local model in Ollama and the answer
 shows on the display (`pc/talk.py`). The camera takes a photo when the model needs one
 ("what am I holding?"), and between photos it checks whether you're at the desk (face and
