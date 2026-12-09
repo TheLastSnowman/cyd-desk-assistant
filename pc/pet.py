@@ -198,17 +198,19 @@ def game_time(state, seconds, day):
 
 
 def play_gain(score):
-    """Fun from a game of catch-the-sparks: 10 for playing, 4 per spark, at most 40.
-    No score (the old one-tap Play) counts as a middling game."""
+    """Fun from a mini-game (catch-the-sparks or zap-the-glitches): 10 for playing,
+    4 per spark caught or glitch zapped, at most 40. No score (the old one-tap Play)
+    counts as a middling game."""
     if score is None:
         return 30
     return int(max(10, min(40, 10 + 4 * score)))
 
 
-def act(state, action, now, score=None, day=""):
+def act(state, action, now, score=None, day="", minigame=None):
     """Apply Charge, Play or Pet. Returns (new state, message for the display).
     Care that does something also earns XP (day = local date, for the daily cap); growing
-    up or unlocking an item replaces the message."""
+    up or unlocking an item replaces the message. minigame names the mini-game behind a
+    score ("zap" for zap-the-glitches), which only changes the message."""
     s = dict(state)
     if action == "charge":
         if s["battery"] >= 99.5:          # shows as 100%
@@ -223,6 +225,8 @@ def act(state, action, now, score=None, day=""):
         s["battery"] = clamp(s["battery"] - PLAY_BATTERY)
         if score is None:
             msg = "Volt had fun!"
+        elif minigame == "zap":
+            msg = f"Zapped {score} glitch{'' if score == 1 else 'es'}! Fun +{gain}"
         else:
             msg = f"Caught {score} spark{'' if score == 1 else 's'}! Fun +{gain}"
     elif action == "pet":
@@ -339,11 +343,14 @@ class Pet:
             out["message"] = message
         return out
 
-    def act(self, action, usage_pct=None, score=None, work=None, game=None, presence=None):
+    def act(self, action, usage_pct=None, score=None, work=None, game=None, presence=None,
+            minigame=None):
+        """minigame: "zap" or "sparks", the mini-game behind a score (not `game`, which
+        means a PC game is running)."""
         now = self.clock()
         self.state = decay(self.state, now, self.night, self.localtime)
         day = time.strftime("%Y-%m-%d", self.localtime(now))
-        self.state, msg = act(self.state, action, now, score, day)
+        self.state, msg = act(self.state, action, now, score, day, minigame)
         return self.view(usage_pct, msg, work, game, presence)
 
     def wear(self, slot, item, usage_pct=None, work=None, game=None, presence=None):

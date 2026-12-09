@@ -69,6 +69,10 @@ def test_act_charge_play_pet():
     assert s["fun"] == 22.0 and msg == "Caught 3 sparks! Fun +22"
     s, msg = P.act(full(fun=0.0), "play", NOON, score=1)
     assert msg == "Caught 1 spark! Fun +14"
+    s, msg = P.act(full(fun=0.0), "play", NOON, score=3, minigame="zap")
+    assert s["fun"] == 22.0 and msg == "Zapped 3 glitches! Fun +22"
+    s, msg = P.act(full(fun=0.0), "play", NOON, score=1, minigame="zap")
+    assert msg == "Zapped 1 glitch! Fun +14"
     assert [P.play_gain(n) for n in (None, 0, 5, 7, 8, 500)] == [30, 10, 30, 38, 40, 40]
     s, msg = P.act(full(fun=10.0, battery=12.0), "play", NOON, score=9)
     assert s["fun"] == 10.0 and s["battery"] == 12.0 and msg == "Too low on power to play: Charge first"

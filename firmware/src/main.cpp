@@ -2354,12 +2354,15 @@ static const int PET_SX = 6, PET_SY = 0, PET_SW = VOLT_W * 4, PET_SH = 148;
 static const char *const PET_ACTIONS[4] = {"charge", "play", "pet", ""};
 static const char *const PET_LABELS[4] = {"Charge", "Play", "Pet", "Style"};
 static bool petStyle = false;   // the Style screen (closet) is open: one "Done" button instead
+static bool petPick = false;    // the game picker (Sparks | Zap | Back) is open
+static const char *const PICK_LABELS[3] = {"Sparks", "Zap", "Back"};
 
-static int petButtonCount() { return petStyle ? 1 : 4; }
+static int petButtonCount() { return petStyle ? 1 : petPick ? 3 : 4; }
 
 static void petButtonRect(int i, int &x, int &y, int &w, int &h) {
   h = 34; y = 167;
   if (petStyle) { x = 6; w = W - 12; return; }
+  if (petPick) { w = 100; x = 6 + i * 104; return; }
   w = 74;
   x = 6 + i * 78;
 }
@@ -2371,7 +2374,7 @@ static void drawPetButtons(int busy = -1) {
     petButtonRect(i, x, y, w, h);
     uint16_t fill = i == busy ? C.busy : C.panel;
     tft.fillRoundRect(x, y, w, h, 8, fill);
-    centerText(petStyle ? "Done" : PET_LABELS[i], x + w / 2, y + 9, 2, C.text, fill);
+    centerText(petPick ? PICK_LABELS[i] : petStyle ? "Done" : PET_LABELS[i], x + w / 2, y + 9, 2, C.text, fill);
   }
 }
 
@@ -2668,23 +2671,232 @@ static void afterCare(int stageBefore) {
   }
 }
 
-static void playWithVolt() {
-  const int stageBefore = pet.stage;
+// Zap the Glitches: glitch bugs creep in from the edges towards Volt; tap one to zap it.
+// Three lives, and they speed up and come faster as the score rises. Returns glitches
+// zapped, or -1 if there wasn't memory for the game.
+static const int ZAP_LIVES = 3, ZAP_MAX = 8;
+static const int ZAP_OY = 46;                       // Volt's top; his center is below
+static const uint32_t ZAP_CAP_MS = 180000;          // safety cap: nothing else runs meanwhile
+
+// A 6 x 5 critter in 2 x 2 px cells. The cyan copy and the nudges make it shimmer.
+static void drawGlitch(TFT_eSprite &g, int x, int y, uint32_t n, int phase) {
+  static const char *const BODY[4] = {" #### ", "#.##.#", "######", "# ## #"};
+  static const char *const LEGS[2] = {"#    #", " #  #"};
+  const int k = (n + phase) % 12;
+  if (k == 0) x += 2;                              // the glitch stutters sideways
+  else if (k == 6) x -= 2;
+  const uint16_t main = rgb(255, 60, 200), ghost = rgb(60, 240, 255);
+  const char *const *rows = BODY;
+  auto cell = [&](int cx, int cy, char c, uint16_t col) {
+    if (c == '#') g.fillRect(cx, cy, 2, 2, col);
+    else if (c == '.') g.fillRect(cx, cy, 2, 2, C.text);   // the eye
+  };
+  for (int pass = k < 3 ? 0 : 1; pass < 2; pass++) {   // ghost first, under the magenta
+    int ox = pass ? x : x - 3;
+    uint16_t col = pass ? main : ghost;
+    for (int r = 0; r < 4; r++)
+      for (int c = 0; c < 6; c++) cell(ox + c * 2, y + r * 2, BODY[r][c], col);
+    const char *legs = LEGS[(n / 3) & 1];          // scuttling legs
+    for (int c = 0; c < 6; c++) cell(ox + c * 2, y + 8, legs[c], col);
+  }
+}
+
+// A lightning bolt: five segments, each kinked sideways, drawn with a white core
+// over an amber outline.
+static void drawBolt(TFT_eSprite &g, int x0, int y0, int x1, int y1) {
+  const uint16_t amber = rgb(242, 165, 65), core = rgb(255, 250, 220);
+  int px[6], py[6];
+  px[0] = x0; py[0] = y0; px[5] = x1; py[5] = y1;
+  int dx = x1 - x0, dy = y1 - y0;
+  float len = sqrtf((float)(dx * dx + dy * dy));
+  if (len < 1) len = 1;
+  for (int i = 1; i < 5; i++) {                    // kink inner points across the bolt
+    int t = i * len / 5;
+    int kink = random(-7, 8);
+    px[i] = x0 + dx * t / (int)len - (int)(dy * kink / len);
+    py[i] = y0 + dy * t / (int)len + (int)(dx * kink / len);
+  }
+  for (int i = 0; i < 5; i++) {
+    g.drawLine(px[i] - 1, py[i], px[i + 1] - 1, py[i + 1], amber);
+    g.drawLine(px[i] + 1, py[i], px[i + 1] + 1, py[i + 1], amber);
+    g.drawLine(px[i], py[i], px[i + 1], py[i + 1], core);
+  }
+}
+
+static int runZapGame() {
+  TFT_eSprite g(&tft);
+  g.setColorDepth(8);
+  if (!g.createSprite(W, GAME_H)) return -1;
+  tft.fillRect(0, GAME_H, W, TAB_Y - GAME_H, C.bg8);
+  int best = prefs.getUShort("zapbest", 0);
+  char strip[48];
+  snprintf(strip, sizeof strip, "Tap the glitches!   Best: %d", best);
+  centerText(strip, W / 2, GAME_H + 12, 2, C.dim, C.bg8);
+
+  struct Glitch { bool on; float x, y, vx, vy; int phase; } gl[ZAP_MAX] = {};
+  struct Burst { uint32_t until; int x, y; } bursts[4] = {};
+  const int cx = W / 2, cy = ZAP_OY + VOLT_H;      // Volt's center, in sprite pixels
+  int score = 0, lives = ZAP_LIVES, boltX = 0, boltY = 0;
+  uint32_t start = millis(), nextSpawn = start + 600, boltUntil = 0;
+  uint32_t happyUntil = 0, hurtUntil = 0, n = 0;
+  bool wasDown = true;                             // the finger that tapped "Zap" may still be down
+  VoltExtras e = petExtras();   // his look, but no weather in the game
+  e.rain = e.snow = e.fog = e.beanie = e.cocoa = e.shades = e.shiver = false;
+  const uint16_t amber = rgb(242, 165, 65), nearWhite = rgb(255, 250, 220);
+
+  while (lives > 0 && millis() - start < ZAP_CAP_MS) {
+    uint32_t now = millis();
+    float speed = min(3.6f, 1.2f + score * 0.06f);
+    uint32_t every = max(420, 1500 - score * 28);
+
+    // Taps: press edge only, so holding a finger doesn't zap what walks under it.
+    int tx, ty;
+    bool down = readTouch(tx, ty);
+    if (down) lastTouchMs = now;
+    if (down && !wasDown && ty < GAME_H) {
+      int hit = -1, hitD = 30 * 30;                // nearest glitch within 30 px: touch is imprecise
+      for (int i = 0; i < ZAP_MAX; i++) {
+        if (!gl[i].on) continue;
+        int dx = (int)gl[i].x - tx, dy = (int)gl[i].y - ty;
+        int d = dx * dx + dy * dy;                 // squared distance, so diagonals count too
+        if (d < hitD) { hitD = d; hit = i; }
+      }
+      if (hit >= 0) {
+        boltX = (int)gl[hit].x; boltY = (int)gl[hit].y;
+        gl[hit].on = false;
+        score++;
+        boltUntil = now + 140;
+        happyUntil = now + 500;
+        for (auto &b : bursts)
+          if ((int32_t)(now - b.until) >= 0) { b.until = now + 300; b.x = boltX; b.y = boltY; break; }
+      }
+    }
+    wasDown = down;
+
+    // Spawning: one from a random edge, aimed at Volt.
+    if ((int32_t)(now - nextSpawn) >= 0) {
+      for (auto &q : gl) {
+        if (q.on) continue;
+        float sx, sy;
+        switch (random(3)) {
+          case 0: sx = -8; sy = random(20, GAME_H - 8); break;
+          case 1: sx = random(8, W - 8); sy = -8; break;
+          default: sx = W + 8; sy = random(20, GAME_H - 8); break;   // keep off the score row
+        }
+        float ang = atan2f(cy - sy, cx - sx) + (random(100) - 50) / 100.0f * 0.35f;
+        float v = speed * (85 + random(30)) / 100.0f;
+        q = {true, sx, sy, cosf(ang) * v, sinf(ang) * v, random(12)};
+        break;
+      }
+      nextSpawn = now + every;
+    }
+
+    // Movement: a glitch that reaches Volt costs a life.
+    for (auto &q : gl) {
+      if (!q.on) continue;
+      q.x += q.vx; q.y += q.vy;
+      if (fabsf(q.x - cx) < 30 && fabsf(q.y - cy) < 30) {
+        q.on = false;
+        lives--;
+        hurtUntil = now + 450;
+      }
+    }
+
+    // Draw. Volt watches the nearest glitch.
+    g.fillSprite(C.bg);
+    int nd = 100000, lx = 0, ly = 0;
+    for (auto &q : gl)
+      if (q.on) {
+        int d = (int)(fabsf(q.x - cx) + fabsf(q.y - cy));
+        if (d < nd) { nd = d; lx = (int)(q.x - cx); ly = (int)(q.y - cy); }
+      }
+    PetMood mood = (int32_t)(now - hurtUntil) < 0 ? PM_SAD
+                 : (int32_t)(now - happyUntil) < 0 ? PM_HAPPY
+                 : nd < 70 ? PM_NERVOUS : PM_IDLE;
+    volt::draw(g, cx - VOLT_W, ZAP_OY, 2, mood, n / 2,
+               constrain(lx / 40, -2, 2), constrain(ly / 40, -1, 1), false, e);
+    for (auto &q : gl) if (q.on) drawGlitch(g, (int)q.x - 6, (int)q.y - 5, n, q.phase);
+    if ((int32_t)(now - boltUntil) < 0) drawBolt(g, cx, ZAP_OY + 20, boltX, boltY);
+    for (auto &b : bursts) {                       // sparks flying out of a zap
+      if ((int32_t)(now - b.until) >= 0) continue;
+      int r = (int)((300 - (int32_t)(b.until - now)) * 40 / 300);
+      for (int k = 0; k < 8; k++) {
+        float a = k * 3.14159f / 4;
+        g.fillRect(b.x + (int)(cosf(a) * r) - 1, b.y + (int)(sinf(a) * r) - 1, 3, 3, k & 1 ? nearWhite : amber);
+      }
+    }
+    if ((int32_t)(now - hurtUntil) < 0)            // static bars: the screen looks glitched
+      for (int i = 0; i < 7; i++)
+        g.fillRect(0, random(GAME_H), W, random(1, 4), i & 1 ? rgb(255, 60, 200) : rgb(60, 240, 255));
+    char hud[24];
+    snprintf(hud, sizeof hud, "Zapped: %d", score);
+    g.setTextColor(C.text, C.bg);
+    g.setTextDatum(TL_DATUM);
+    g.drawString(hud, 6, 4, 2);
+    for (int i = 0; i < ZAP_LIVES; i++) {          // little lightning bolts, one per life
+      int bx = W - 14 - i * 16, by = 4;
+      uint16_t col = i < lives ? amber : C.panel;
+      g.fillTriangle(bx, by, bx + 6, by, bx + 2, by + 6, col);
+      g.fillTriangle(bx + 2, by + 4, bx + 6, by + 4, bx + 1, by + 11, col);
+    }
+    g.pushSprite(0, 0);
+    n++;
+    uint32_t spent = millis() - now;
+    if (spent < 40) delay(40 - spent);
+  }
+
+  // A short celebration before handing back to the Pet tab.
+  bool record = score > best;
+  if (record) { best = score; prefs.putUShort("zapbest", score); }
+  for (int i = 0; i < 28; i++) {
+    g.fillSprite(C.bg);
+    char done[32];
+    snprintf(done, sizeof done, "Zapped %d glitch%s!", score, score == 1 ? "" : "es");
+    g.setTextColor(C.text, C.bg);
+    g.setTextDatum(TC_DATUM);
+    g.drawString(done, W / 2, 16, 4);
+    if (record && i / 4 % 2) {
+      g.setTextColor(amber, C.bg);
+      g.drawString("New best!", W / 2, 52, 2);
+    }
+    volt::draw(g, W / 2 - VOLT_W, GAME_VOLT_Y, 2, score ? PM_HAPPY : PM_SAD, i, 0, 0, false, e);
+    g.pushSprite(0, 0);
+    delay(70);
+  }
+  g.setTextDatum(TL_DATUM);
+  g.deleteSprite();
+  return score;
+}
+
+static void openGamePicker() {
   if (petFresh() && pet.battery < 15) {   // too low on power: the PC refuses, and says why
     petAction("play");
     drawPetPanel();
     return;
   }
+  petPick = true;
+  strlcpy(pet.msg, "Pick a game!", sizeof pet.msg);
+  pet.msgUntil = millis() + 4000;
+  drawPetButtons();
+  drawPetPanel();
+}
+
+static void playWithVolt(int game) {   // 0 = Sparks, 1 = Zap
+  const int stageBefore = pet.stage;
+  petPick = false;
   petSpriteStop();                      // free its memory for the game's bigger sprite
-  int score = runSparkGame();
+  int score = game == 1 ? runZapGame() : runSparkGame();
   petSpriteStart();
   drawPet();
   drawPetButtons(1);
   strlcpy(pet.msg, "...", sizeof pet.msg);
   pet.msgUntil = millis() + 4000;
   drawPetPanel();
-  char action[24];
-  if (score >= 0) snprintf(action, sizeof action, "play?score=%d", min(score, 999));
+  char action[32];                      // "play?score=999&game=zap" needs the room
+  if (score >= 0) {
+    if (game == 1) snprintf(action, sizeof action, "play?score=%d&game=zap", min(score, 999));
+    else snprintf(action, sizeof action, "play?score=%d", min(score, 999));
+  }
   else strcpy(action, "play");          // no memory for the game: a plain play
   petAction(action);
   afterCare(stageBefore);
@@ -2736,7 +2948,7 @@ static void chargeVolt() {
 
 static void doPetAction(int i) {
   if (i == 0) { chargeVolt(); return; }
-  if (i == 1) { playWithVolt(); return; }
+  if (i == 1) { openGamePicker(); return; }
   if (i == 3) {                         // open the Style screen
     petStyle = true;
     drawPetButtons();
@@ -3167,7 +3379,7 @@ static void handleTap(int x, int y) {
   if (y >= TAB_Y) {
     Screen want = TABS[min(TAB_COUNT - 1, x / (W / TAB_COUNT))];
     if (want != screen) {
-      if (screen == SCR_PET) { petSpriteStop(); petStyle = false; clearPreviews(); }
+      if (screen == SCR_PET) { petSpriteStop(); petStyle = false; petPick = false; clearPreviews(); }
       if (screen == SCR_CLOCK) { radarFree(); clockSub = CLK_WEATHER; }   // its memory back
       screen = want;
       confirmIdx = -1;
@@ -3198,6 +3410,21 @@ static void handleTap(int x, int y) {
       radarMessage(radarRegional ? "Loading regional radar..." : "Loading local radar...");
     }
     return;
+  }
+  if (screen == SCR_PET && petPick) {    // game picker: Sparks | Zap | Back, nothing else
+    for (int i = 0; i < 3; i++) {
+      int bx, by, bw, bh;
+      petButtonRect(i, bx, by, bw, bh);
+      if (x >= bx && x < bx + bw && y >= by && y < by + bh) {
+        if (i < 2) { playWithVolt(i); return; }
+        petPick = false;                 // Back
+        pet.msgUntil = 0;
+        drawPetButtons();
+        drawPetPanel();
+        return;
+      }
+    }
+    return;                              // any other tap: picker stays open
   }
   if (screen == SCR_PET && petStyle) {   // Style screen: slot arrows, and Done
     if (x >= 230 && y < 34) {            // the stage name: preview each growth stage

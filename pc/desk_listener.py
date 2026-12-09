@@ -16,7 +16,8 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  Claude usage limits; see "Claude usage" below
     GET  /api/pet             -> {"ok", "name", "mood", "note", "battery", "fun", "rest", "age_days"}
     POST /api/pet/<action>    -> the same plus "message"; action is charge | play | pet,
-                                 and play may add ?score=N (sparks caught in the mini-game)
+                                 and play may add ?score=N (sparks caught or glitches zapped
+                                 in the mini-game), optionally &game=zap|sparks
     POST /api/pet/wear/<slot>/<item>  slot head | neck | paint | gear; item an unlocked id, or "none"
                                  /api/pet also carries xp, stage, stage_name, next_stage_xp,
                                  next_unlock, wear and the items list (see pet.ITEMS)
@@ -412,9 +413,9 @@ def usage_peak():
     return max(pcts) if pcts else None
 
 
-def pet_view(desk, pet, action=None, score=None, wear=None):
+def pet_view(desk, pet, action=None, score=None, wear=None, minigame=None):
     """What /api/pet returns, after an optional Charge/Play/Pet (Play may carry a game
-    score) or a change of clothes (wear = (slot, item))."""
+    score, and minigame which one) or a change of clothes (wear = (slot, item))."""
     if pet is None:
         return {"ok": False, "message": "The pet is turned off in desk_config.json"}
     buttons = desk.buttons(wait=False)   # it only looks for on/off changes; never wait
@@ -427,7 +428,7 @@ def pet_view(desk, pet, action=None, score=None, wear=None):
         if wear:
             return pet.wear(*wear, usage_pct=peak, work=work, game=game, presence=seen)
         if action:
-            return pet.act(action, peak, score, work, game, presence=seen)
+            return pet.act(action, peak, score, work, game, presence=seen, minigame=minigame)
         return pet.view(peak, work=work, game=game, presence=seen)
 
 
@@ -544,11 +545,13 @@ def make_handler(desk, token, pet=None):
                     log.info("pet wear %s %s -> %s", m.group(1), m.group(2), body.get("message", ""))
                     self._send(200, body)
                 return
-            m = re.fullmatch(r"/api/pet/(charge|pet|play)(?:\?score=(\d{1,3}))?", self.path)
+            m = re.fullmatch(r"/api/pet/(charge|pet|play)(?:\?score=(\d{1,3})(?:&game=(zap|sparks))?)?",
+                             self.path)
             if m and (m.group(2) is None or m.group(1) == "play"):
                 if self._authorized():
                     score = int(m.group(2)) if m.group(2) is not None else None
-                    body = pet_view(desk, pet, action=m.group(1), score=score)
+                    body = pet_view(desk, pet, action=m.group(1), score=score,
+                                    minigame=m.group(3))
                     log.info("pet %s -> %s", m.group(1), body.get("message", ""))
                     self._send(200, body)
                 return

@@ -261,6 +261,11 @@ def test_pet_routes():
             code, body = call("/api/pet/play?score=4", "POST")
             assert code == 200 and body["message"] == "Caught 4 sparks! Fun +26"
             assert call("/api/pet/pet?score=4", "POST")[0] == 404      # only play takes a score
+            code, body = call("/api/pet/play?score=2&game=zap", "POST")
+            assert code == 200 and (body["message"].startswith("Zapped 2 glitches")
+                                    or body["message"].startswith("Unlocked"))
+            assert call("/api/pet/play?score=2&game=snake", "POST")[0] == 404
+            assert call("/api/pet/play?game=zap", "POST")[0] == 404    # a game name needs a score
             assert call("/api/pet/play?score=-1", "POST")[0] == 404
             assert call("/api/pet/play?score=1234", "POST")[0] == 404
             assert call("/api/pet/feed", "POST")[0] == 404
