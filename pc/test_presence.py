@@ -24,7 +24,7 @@ def test_nothing_yet_is_unknown():
 
 
 def test_arrive_stay_through_misses_then_leave():
-    p = make()
+    p = make(away_after=180)
     p.check({"faces": 1, "score": 0.9}, now=100)
     v = p.view(100)
     assert v["state"] == "present" and v["arrived_at"] == 100 and v["away_for"] is None

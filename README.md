@@ -173,17 +173,17 @@ More keys in the same `"voice"` object:
 
 ### Presence
 
-With the XIAO connected, Volt notices when you're at the desk. Every 2 seconds, between photos, the XIAO checks a frame with two of Espressif's on-board detectors: one for faces, one for people (a person whichever way they're facing, which matters because the camera sees you from the side while you look at your monitor). It sends the PC only the counts and scores; the frame never leaves the board. `pc/presence.py` decides from those: one sighting and you're here; three minutes without one and you've gone. The pet uses that for its welcome back, its nap while you're away, and the break nudge (see [Volt](#volt)).
+With the XIAO connected, Volt notices when you're at the desk. Every 2 seconds, between photos, the XIAO checks a frame with two of Espressif's on-board detectors: one for faces, one for people (a person whichever way they're facing, which matters because the camera sees you from the side while you look at your monitor). It sends the PC only the counts and scores; the frame never leaves the board. `pc/presence.py` decides from those: one sighting and you're here; ten minutes without one and you've gone. The pet uses that for its welcome back, its nap while you're away, and the break nudge (see [Volt](#volt)).
 
 Optional, in `desk_config.json`:
 
 ```json
-"presence": {"away_after": 180, "break_after": 3600, "min_score": 0.5, "min_person": 0.6}
+"presence": {"away_after": 600, "break_after": 3600, "min_score": 0.5, "min_person": 0.6}
 ```
 
-- `away_after`: seconds without a sighting before you count as gone (180).
+- `away_after`: seconds without a sighting before you count as gone (600, ten minutes).
 - `break_after`: seconds at the desk before Volt suggests a break (3600).
-- `min_score`, `min_person`: the lowest face and person scores that count. In one test with the XIAO in the case, 5 minutes of working at the desk gave a person score of 0.6 or more in 13% of checks (the median was 0.36); 5 minutes of empty desk, lights on, never scored above 0.39. 13% is plenty, since one sighting in three minutes keeps you present, so the defaults leave a margin. The face detector hardly ever fires while you look at your monitor rather than at Volt. A lower `min_person` notices you sooner when you sit down, at the risk of mistaking the room for you.
+- `min_score`, `min_person`: the lowest face and person scores that count. In one test with the XIAO in the case, 5 minutes of working at the desk gave a person score of 0.6 or more in 13% of checks (the median was 0.36); 5 minutes of empty desk, lights on, never scored above 0.39. 13% is plenty, since one sighting in ten minutes keeps you present, so the defaults leave a margin. The face detector hardly ever fires while you look at your monitor rather than at Volt. A lower `min_person` notices you sooner when you sit down, at the risk of mistaking the room for you.
 - To tune them for your room: `GET /api/presence?since=<unix time>` adds the raw `[face, person]` scores of every check since then (up to 10 minutes back). Fetch it after a few minutes at the desk and again after a few minutes away, and set each minimum above the highest score the empty desk produced.
 - `"presence": false` turns it off.
 

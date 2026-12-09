@@ -20,7 +20,7 @@ and a nudge after BREAK_AFTER seconds of sitting without a break.
 import threading
 import time
 
-AWAY_AFTER = 180       # seconds without a face before you count as gone
+AWAY_AFTER = 600       # seconds without a sighting before you count as gone
 BREAK_AFTER = 3600     # seconds of sitting before Volt suggests a break
 MIN_SCORE = 0.5        # a face scoring below this doesn't count
 MIN_PERSON = 0.6       # nor a person below this
