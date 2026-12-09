@@ -52,7 +52,7 @@ static const int TAB_Y = 204;  // tab bar occupies TAB_Y..H
 static const int SUB_H = 26;   // Clock and PC: a sub-tab strip just above the tab bar
 static const int SUB_Y = TAB_Y - SUB_H;   // the strip occupies SUB_Y..TAB_Y
 
-// ---- colours (built at runtime so red/blue can be swapped per panel) ---------
+// ---- colors (built at runtime so red/blue can be swapped per panel) ---------
 static bool swapRB = DEFAULT_SWAP_RB;
 static bool invertPanel = DEFAULT_INVERT;
 
@@ -1374,7 +1374,7 @@ TFT_eSprite *S;
 int OX, OY, SC, DY, SHX;
 uint8_t PAINT = PAINT_STEEL;   // set by draw() from the extras
 
-// Paint jobs: body, shade, belly plate, wing. Prism has no fixed colours: its hue drifts.
+// Paint jobs: body, shade, belly plate, wing. Prism has no fixed colors: its hue drifts.
 const uint8_t PAINTS[PAINT_COUNT - 1][4][3] = {
     {{139, 147, 167}, {92, 100, 120}, {201, 206, 217}, {74, 82, 102}},     // steel
     {{120, 200, 170}, {70, 150, 125}, {210, 240, 225}, {60, 130, 120}},    // mint
@@ -1386,7 +1386,7 @@ const uint8_t PAINTS[PAINT_COUNT - 1][4][3] = {
     {{115, 160, 85}, {75, 115, 55}, {210, 230, 175}, {95, 85, 50}},        // moss
     {{80, 75, 135}, {55, 50, 100}, {175, 170, 220}, {110, 65, 150}},       // night
 };
-uint16_t PAL[4];   // the current paint's four colours, set by setPaint()
+uint16_t PAL[4];   // the current paint's four colors, set by setPaint()
 
 // h 0..359, s and v 0..1.
 uint16_t hsv(int h, float s, float v) {
@@ -1400,7 +1400,7 @@ uint16_t hsv(int h, float s, float v) {
 
 void setPaint(uint8_t paint, uint32_t n) {
   PAINT = paint < PAINT_COUNT ? paint : PAINT_STEEL;
-  if (PAINT == PAINT_PRISM) {   // a full turn of the colour wheel about every 15 s
+  if (PAINT == PAINT_PRISM) {   // a full turn of the color wheel about every 15 s
     const int h = (int)(n * 3 % 360);
     PAL[0] = hsv(h, 0.55f, 0.9f); PAL[1] = hsv(h, 0.6f, 0.65f);
     PAL[2] = hsv(h, 0.2f, 1.0f);  PAL[3] = hsv(h + 90, 0.6f, 0.7f);
@@ -1473,7 +1473,7 @@ void snowman(int stage) {
 }
 
 // ---- holidays ----------------------------------------------------------------------
-// A small glyph from rows of '#' (and optionally '+' for a second colour).
+// A small glyph from rows of '#' (and optionally '+' for a second color).
 void glyph(int x, int y, const char *const *rows, int h, uint16_t c, uint16_t c2 = 0) {
   for (int r = 0; r < h; r++)
     for (int i = 0; rows[r][i]; i++) {
@@ -1888,7 +1888,7 @@ void neckItem(uint8_t item, uint32_t n, int t) {
       px(19 + b, 24 + t, colorOf('o')); px(20 + b, 24 + t, colorOf('o'));
       break;
     }
-    case NECK_PENDANT: {    // a fine gold chain and a gem that slowly changes colour
+    case NECK_PENDANT: {    // a fine gold chain and a gem that slowly changes color
       const uint16_t chain = rgb(240, 200, 90);
       for (int i = 0; i < 4; i++) { px(15 + i, 19 + i + t, chain); px(24 - i, 19 + i + t, chain); }
       static const uint8_t GEM[3][3] = {{170, 90, 255}, {70, 220, 240}, {255, 90, 170}};

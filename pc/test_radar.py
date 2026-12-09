@@ -89,20 +89,20 @@ def test_image_is_display_sized_jpeg_and_cached():
         assert calls["maps"] == maps + 1
 
 
-def test_recolour_rain_green_to_red_snow_kept():
-    assert len(R._hex_colours(R.UB_RAIN)) == 85 and len(R._hex_colours(R.UB_SNOW)) == 87
+def test_recolor_rain_green_to_red_snow_kept():
+    assert len(R._hex_colors(R.UB_RAIN)) == 85 and len(R._hex_colors(R.UB_SNOW)) == 87
     light, heavy = (0x88, 0xdd, 0xee, 255), (0xff, 0x44, 0x00, 255)     # 15 and 45 dBZ
     snow, odd = (0x98, 0xd8, 0xff, 255), (1, 2, 3, 255)
     noise = (0x63, 0x61, 0x59, 0x14)                                    # -10 dBZ
     img = Image.new("RGBA", (5, 1))
     img.putdata([light, heavy, snow, odd, noise])
-    out = list(R.recolour(img).getdata())
+    out = list(R.recolor(img).getdata())
     r, g, b, a = out[0]
     assert g > r and g > b and a == 255                 # light rain is green
     assert out[1] == (255, 90, 0, 255)                  # heavy rain on the orange stop
-    assert out[2] == snow and out[3] == odd             # snow and unknown colours kept
+    assert out[2] == snow and out[3] == odd             # snow and unknown colors kept
     assert out[4][3] == 0                               # below 5 dBZ is not drawn
-    assert R.rain_colour(80) == (255, 255, 255, 255) and R.rain_colour(4) == (0, 0, 0, 0)
+    assert R.rain_color(80) == (255, 255, 255, 255) and R.rain_color(4) == (0, 0, 0, 0)
 
 
 def test_index_reports_a_failed_fetch():

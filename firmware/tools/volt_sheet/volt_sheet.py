@@ -164,7 +164,7 @@ def main():
         for need, idx, iid in order:
             name = items.get(iid, ("Steel paint" if iid == "steel" else iid, 0))[0].replace(" paint", "")
             sub = f"{need} XP" if need else "default"
-            add(section, name, sub + (", colour drifts" if iid == "prism" else ""), **{key: idx})
+            add(section, name, sub + (", color drifts" if iid == "prism" else ""), **{key: idx})
     hol_names = re.findall(r'"([^"]*)"', re.search(r"HOL_NAMES\[HOL_COUNT\]\s*=\s*\{([^}]*)\}", src).group(1))
     for i in range(1, len(hols)):
         name = hol_names[i].removeprefix("the ")

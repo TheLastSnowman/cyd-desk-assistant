@@ -9,9 +9,9 @@ Sources, both free with no key, both credited on the image:
   - RainViewer (https://www.rainviewer.com/api.html): the last two hours of radar in
     10-minute frames. The free tier serves zoom 7 at most ("Zoom Level Not Supported"
     tiles above that), so the local view is zoom-7 radar scaled up.
-    Its free tier also ignores the colour scheme in the URL and always sends "Universal
+    Its free tier also ignores the color scheme in the URL and always sends "Universal
     Blue", where light rain is a blue that is hard to see on the dark map, so rain is
-    recoloured here to the usual green-yellow-red scale (see recolour()).
+    recolored here to the usual green-yellow-red scale (see recolor()).
   - OpenStreetMap tiles, inverted and tinted dark to sit with the display's theme. Their
     tile policy asks for light use, an identifying User-Agent and caching: the map never
     changes here, so each tile is fetched once and kept in radar_cache/ for good.
@@ -45,8 +45,8 @@ OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "cyd-desk-assistant/1.0 (personal desk display; tiles cached)"
 CREDIT = "RainViewer | (c) OpenStreetMap"
 
-# RainViewer's "Universal Blue" colours as RGBA hex, one per dBZ from UB_FIRST_DBZ up,
-# from https://www.rainviewer.com/files/rainviewer_api_colors_table.csv. Every coloured
+# RainViewer's "Universal Blue" colors as RGBA hex, one per dBZ from UB_FIRST_DBZ up,
+# from https://www.rainviewer.com/files/rainviewer_api_colors_table.csv. Every colored
 # pixel in a sample of tiles matched one of these exactly.
 UB_FIRST_DBZ = -10
 UB_RAIN = (
@@ -60,7 +60,7 @@ UB_RAIN = (
     "ff77ffffff6cffffff62ffffff58ffffff4effffffffffffffffffffffffffffffffffffffffffff"
     "ffffffffffffffffffffffffffffffffffffffff"
 )
-UB_SNOW = (     # snow keeps these white-to-blue colours: rain never uses them
+UB_SNOW = (     # snow keeps these white-to-blue colors: rain never uses them
     "cfffff00ceffff0ccdffff19ccffff26cbffff33cbffff3fcaffff4cc9ffff59c8ffff66c7ffff72"
     "c7ffff7fc6ffff8cc5ffff99c4ffffa5c3ffffb2c3ffffbfc2ffffccc1ffffd8c0ffffe5bffffff2"
     "bfffffffb8f8ffffb2f2ffffabebffffa5e5ffff9fdfffff98d8ffff92d2ffff8bcbffff85c5ffff"
@@ -71,7 +71,7 @@ UB_SNOW = (     # snow keeps these white-to-blue colours: rain never uses them
     "002fffff002bffff0028ffff0025ffff0022ffff001fffff001bffff0018ffff0015ffff0012ffff"
     "000fffff000cffff0009ffff0006ffff0002ffff0000ffff0000ffff"
 )
-# The colours rain is drawn in: (dBZ, RGBA), blended between stops. Below the first stop
+# The colors rain is drawn in: (dBZ, RGBA), blended between stops. Below the first stop
 # nothing is drawn (it rarely reaches the ground); the faint end fades in.
 RAIN_SCALE = [
     (5, (60, 170, 60, 0)), (12, (70, 200, 70, 150)), (15, (80, 220, 80, 255)),
@@ -166,7 +166,7 @@ class Radar:
             data = self.fetch(f"{self.host}{frame_path}/{TILE}/{z}/{x}/{y}/2/1_1.png")
         except OSError:
             return None                      # a missing tile is just no rain drawn
-        return recolour(Image.open(io.BytesIO(data)).convert("RGBA"))
+        return recolor(Image.open(io.BytesIO(data)).convert("RGBA"))
 
     def _stitch(self, tile, z, cx, cy, w, h, mode):
         """A w x h canvas centred on world pixel (cx, cy) at zoom z."""
@@ -249,7 +249,7 @@ class Radar:
             return self.images[key]
 
 
-def rain_colour(dbz):
+def rain_color(dbz):
     """RGBA for rain of strength `dbz` on RAIN_SCALE; clear below its first stop."""
     if dbz < RAIN_SCALE[0][0]:
         return (0, 0, 0, 0)
@@ -260,28 +260,28 @@ def rain_colour(dbz):
     return RAIN_SCALE[-1][1]
 
 
-def _hex_colours(s):
+def _hex_colors(s):
     return [tuple(bytes.fromhex(s[i:i + 8])) for i in range(0, len(s), 8)]
 
 
-def _recolour_map():
-    """Universal Blue colour -> the colour drawn. Where the table repeats a colour (the
+def _recolor_map():
+    """Universal Blue color -> the color drawn. Where the table repeats a color (the
     top of the scale) the lowest dBZ wins."""
     m = {}
-    for i, c in enumerate(_hex_colours(UB_RAIN)):
-        m.setdefault(c, rain_colour(UB_FIRST_DBZ + i))
-    for c in _hex_colours(UB_SNOW):
+    for i, c in enumerate(_hex_colors(UB_RAIN)):
+        m.setdefault(c, rain_color(UB_FIRST_DBZ + i))
+    for c in _hex_colors(UB_SNOW):
         m.setdefault(c, c)
     return m
 
 
-RECOLOUR = _recolour_map()
+RECOLOR = _recolor_map()
 
 
-def recolour(img):
-    """A RainViewer Universal Blue RGBA tile with rain redrawn green to red. Colours not
+def recolor(img):
+    """A RainViewer Universal Blue RGBA tile with rain redrawn green to red. Colors not
     in the table are left alone."""
-    img.putdata([RECOLOUR.get(p, p) for p in img.getdata()])
+    img.putdata([RECOLOR.get(p, p) for p in img.getdata()])
     return img
 
 

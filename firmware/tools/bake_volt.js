@@ -28,7 +28,7 @@ const poly = pts => (x, y) => {
 };
 const mx = pts => pts.map(([x, y]) => [40 - x, y]);
 
-// Palette characters (colours live in the firmware): o outline, b body, s shade,
+// Palette characters (colors live in the firmware): o outline, b body, s shade,
 // l belly plate, w wing, a amber bolt, v visor.
 //
 // Growth stages (pc/pet.py STAGES). The head is the same size at every stage, but sits
