@@ -69,8 +69,8 @@ LOOK_TOOL = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {}}}}
 
 WAIT_MSG = "I'm helping LangChat with a task right now. Ask me again in a bit!"
-CAMERA_MSG = "My camera needs the GPU, and LangChat is using it. Ask me again when it's done."
-SHARED_FAIL_MSG = "Couldn't reach LangChat's model on the PC."
+CAMERA_MSG = "I can't use my camera while the GPU is shared. Ask me again later."
+SHARED_FAIL_MSG = "Couldn't reach the shared model on the PC."
 
 
 class ToolCall:
