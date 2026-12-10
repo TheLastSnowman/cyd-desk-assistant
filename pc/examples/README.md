@@ -17,7 +17,7 @@ It registers `DeskAssistant-vr-on-meta`, `DeskAssistant-vr-on-vd` and `DeskAssis
 
 ## LangChat on/off, and Volt working while it does
 
-[`langchat.ps1`](langchat.ps1) `-Action on` runs LangChat's `startConsole.bat`; `-Action off` first asks its supervisor for a clean shutdown (`.restart_request.json` with `{"scope": "shutdown"}`), waits up to 90 s, then closes the console and the model server it started. The button's status is LangChat's web UI answering on port 7860, and it asks for confirmation.
+[`langchat.ps1`](langchat.ps1) `-Action on` runs LangChat's `startConsole.bat`; `-Action off` first asks its supervisor for a clean shutdown (`.restart_request.json` with `{"scope": "shutdown"}`), waits up to 90 s, then closes the console and the model server it started. A model server that runs detached from the console (such as Strata's `launch --no-tui`) would keep holding the GPU, so it then also runs the `stop_command` that LangChat's `console.json` sets for the server in use (`model_server`). The button's status is LangChat's web UI answering on port 7860, and it asks for confirmation.
 
 `"langchat_events"` under `"pet"` points the listener at LangChat's task log (`events.jsonl`), and Volt shows **working** while a task runs, with a note like *LangChat is using web_search* (see `pc/langchat_activity.py`). A task counts from *started* until *done*, *error* or *awaiting* an answer; one silent for 30 minutes is assumed dead. For any other tool, use `POST /api/busy` instead (see "Busy" in the main README).
 
