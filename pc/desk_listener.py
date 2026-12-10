@@ -935,6 +935,7 @@ def main(argv):
         global TALK
         TALK = talk.Talk(cfg["token"], cfg["voice"], look=VOICE.snapshot)
         TALK.camera = lambda: VOICE.connected is not None
+        TALK.langchat_busy = lambda: LANGCHAT is not None and LANGCHAT.poll() is not None
         VOICE.on_listen, VOICE.on_idle = TALK.listening, TALK.nothing
         VOICE.on_prompt, VOICE.on_error = TALK.prompt, TALK.failed
         if cfg["presence"] is not False:

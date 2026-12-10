@@ -12,6 +12,7 @@ event for STALE_SECONDS is assumed to have died (LangChat killed mid-task).
 """
 
 import json
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,7 @@ class LangChatActivity:
         self.offset = 0
         self.partial = b""      # an unfinished last line, completed on a later read
         self.active = {}        # task id -> {"at": epoch, "tool": str | None}
+        self.lock = threading.Lock()   # poll() runs on the Pet tab and the voice thread
 
     def _read_new(self):
         try:
@@ -68,23 +70,24 @@ class LangChatActivity:
 
     def poll(self):
         """Catch up on the log. Returns None when idle, else a short note for the display."""
-        now = self.clock()
-        for rec in self._read_new():
-            tid, ev = rec.get("id"), rec.get("event")
-            if tid is None or not isinstance(ev, str):
-                continue
-            at = _epoch(rec.get("ts"), now)
-            if ev in FINISHED:
-                self.active.pop(tid, None)
-            elif ev in WORKING:
-                task = self.active.setdefault(tid, {"at": at, "tool": None})
-                task["at"] = max(task["at"], at)
-                if ev == "tool_start":
-                    task["tool"] = (rec.get("payload") or "").strip()[:24] or None
-                elif ev in ("started", "resumed"):
-                    task["tool"] = None
-        self.active = {t: v for t, v in self.active.items() if now - v["at"] < STALE_SECONDS}
-        if not self.active:
-            return None
-        newest = max(self.active.values(), key=lambda v: v["at"])
-        return f"LangChat is using {newest['tool']}" if newest["tool"] else "Working on a LangChat task"
+        with self.lock:
+            now = self.clock()
+            for rec in self._read_new():
+                tid, ev = rec.get("id"), rec.get("event")
+                if tid is None or not isinstance(ev, str):
+                    continue
+                at = _epoch(rec.get("ts"), now)
+                if ev in FINISHED:
+                    self.active.pop(tid, None)
+                elif ev in WORKING:
+                    task = self.active.setdefault(tid, {"at": at, "tool": None})
+                    task["at"] = max(task["at"], at)
+                    if ev == "tool_start":
+                        task["tool"] = (rec.get("payload") or "").strip()[:24] or None
+                    elif ev in ("started", "resumed"):
+                        task["tool"] = None
+            self.active = {t: v for t, v in self.active.items() if now - v["at"] < STALE_SECONDS}
+            if not self.active:
+                return None
+            newest = max(self.active.values(), key=lambda v: v["at"])
+            return f"LangChat is using {newest['tool']}" if newest["tool"] else "Working on a LangChat task"

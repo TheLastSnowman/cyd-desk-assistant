@@ -166,6 +166,7 @@ More keys in the same `"voice"` object:
 - `model`: the Ollama model (default `gemma4:12b`: it fits in 8 GB of VRAM, followed the short-answer rules best of the models tried, and can see images, for the camera). It's told it's Volt and to keep answers to a few sentences. Thinking is turned off (`"think": false`), since it only delays a short answer.
 - `ollama`: Ollama's address (default `http://127.0.0.1:11434`).
 - `keep_alive`: how long Ollama keeps the model loaded after an answer (default `30m`).
+- `shared`: an OpenAI-compatible server that another app keeps loaded, such as LangChat's, for example `"shared": {"url": "http://127.0.0.1:8080/v1", "model": "qwen4-35b-a3b-ud-iq4_xs"}`. When it is up and LangChat is idle, Volt asks it instead of Ollama, so both can share one GPU. While LangChat works on a task, Volt says he's busy and asks no model. There's no camera through it: a question that needs a photo gets an apology instead. Leaving it out keeps the Ollama-only behavior.
 - `ui_port`: the display's UDP port for answers (8768; change `TALK_UI_PORT` in `firmware/include/config.h` to match).
 - `camera_rotate`: degrees clockwise to turn the camera's photos (default 90, for how the Volt case holds the XIAO; 0 if yours sits upright). Needs Pillow.
 

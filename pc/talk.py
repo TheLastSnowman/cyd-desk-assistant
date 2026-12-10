@@ -1,7 +1,8 @@
 """Answering "Hey Volt" prompts, and showing the conversation on the display.
 
-voice.py hears the prompt; this module asks a local model in Ollama and pushes what is
-happening to the display as it happens:
+voice.py hears the prompt; this module asks a local model — Ollama, or a shared
+OpenAI-compatible server when one is configured and up — and pushes what is happening
+to the display as it happens:
 
     listening   "Hey Volt" was heard; the XIAO is streaming
     thinking    the PC has the words (q) and is asking the model
@@ -66,6 +67,10 @@ LOOK_TOOL = {"type": "function", "function": {
                    "when answering needs to see something: the person, what they are holding, "
                    "showing, wearing or doing, or the desk and room.",
     "parameters": {"type": "object", "properties": {}}}}
+
+WAIT_MSG = "I'm helping LangChat with a task right now. Ask me again in a bit!"
+CAMERA_MSG = "My camera needs the GPU, and LangChat is using it. Ask me again when it's done."
+SHARED_FAIL_MSG = "Couldn't reach LangChat's model on the PC."
 
 
 class ToolCall:
@@ -153,6 +158,74 @@ def tidy(text, limit=MAX_ANSWER):
     return cut[:cut.rfind(" ")].rstrip(",;:") + "..."
 
 
+def stream_openai(url, model, messages, tools=None, timeout=120):
+    """Yield text pieces or a ToolCall from an OpenAI-compatible streaming endpoint."""
+    body = {"messages": messages, "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    if model:
+        body["model"] = model
+    if tools:
+        body["tools"] = tools
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data,
+                                 {"Content-Type": "application/json"})
+    names, args = {}, {}
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            line = raw.decode("utf-8").strip()
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:]
+            if payload == "[DONE]":
+                break
+            chunk = json.loads(payload)
+            if chunk.get("error"):
+                raise RuntimeError(chunk["error"])
+            delta = (chunk.get("choices") or [{}])[0].get("delta", {})
+            content = delta.get("content")
+            if content:
+                yield content
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                if idx not in names:
+                    names[idx] = ""
+                    args[idx] = ""
+                fn = tc.get("function", {})
+                if "name" in fn:
+                    names[idx] = fn["name"]
+                if "arguments" in fn:
+                    args[idx] += fn["arguments"]
+    for idx in sorted(names):
+        try:
+            parsed = json.loads(args[idx]) if args[idx] else {}
+        except (json.JSONDecodeError, ValueError):
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        yield ToolCall(names[idx], parsed)
+
+
+def server_up(url, timeout=1.0):
+    """True when *url* is reachable and its /models endpoint returns 200."""
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/models")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def route(shared_url, up, busy):
+    """Decide which backend to use: "ollama", "wait", or "shared"."""
+    if not shared_url or not up:
+        return "ollama"
+    if busy:
+        return "wait"
+    return "shared"
+
+
 # ---- Ollama -------------------------------------------------------------------
 
 def stream_chat(url, model, messages, keep_alive, tools=None, timeout=120):
@@ -197,12 +270,18 @@ def warm_up(url, model, keep_alive):
 # ---- the conversation ------------------------------------------------------------
 
 class Talk:
-    def __init__(self, token, cfg=None, sender=None, chat=stream_chat, clock=time.time, look=None):
+    def __init__(self, token, cfg=None, sender=None, chat=stream_chat, clock=time.time, look=None,
+                 shared_chat=stream_openai, up=server_up):
         cfg = cfg if isinstance(cfg, dict) else {}
         self.token = token
         self.model = cfg.get("model", "gemma4:12b")
         self.ollama = cfg.get("ollama", "http://127.0.0.1:11434")
         self.keep_alive = cfg.get("keep_alive", "30m")
+        shared = cfg.get("shared")
+        if not isinstance(shared, dict) or not shared.get("url"):
+            shared = {}
+        self.shared_url = shared.get("url", "")
+        self.shared_model = shared.get("model", "")
         self.ui_port = cfg.get("ui_port", UI_PORT)
         self.display_ip = None          # set by the listener from the display's requests
         self.history = []
@@ -210,6 +289,9 @@ class Talk:
         self.clock = clock
         self.look = look                # () -> JPEG bytes or None; the XIAO's camera
         self.camera = lambda: True      # replaced by the listener: is a XIAO connected right now?
+        self.shared_chat = shared_chat   # OpenAI-style model call; the listener may replace it
+        self.up = up                     # url -> bool; the listener may replace it
+        self.langchat_busy = lambda: False   # replaced by the listener: is LangChat working?
         self._seq = 0
         self._lock = threading.Lock()
         self._busy = threading.Lock()   # one answer at a time
@@ -243,8 +325,13 @@ class Talk:
     def listening(self):
         self._cancel.set()       # a new prompt replaces one still being answered
         self.push("listening")
-        threading.Thread(target=warm_up, args=(self.ollama, self.model, self.keep_alive),
-                         name="ollama-warm", daemon=True).start()
+        def warm():
+            # Loading gemma4:12b next to the shared model is the problem being fixed:
+            # warm Ollama only when that is the route.
+            if route(self.shared_url, self.up(self.shared_url) if self.shared_url else False,
+                     self.langchat_busy()) == "ollama":
+                warm_up(self.ollama, self.model, self.keep_alive)
+        threading.Thread(target=warm, name="ollama-warm", daemon=True).start()
 
     def nothing(self):
         self.push("idle")
@@ -262,11 +349,21 @@ class Talk:
             self.push("thinking", q=question)
             t0 = self.clock()
             camera = self.look is not None and self.camera()
-            msgs = build_messages(self.history, question, t0, camera)
-            tools = [LOOK_TOOL] if camera else None
+            where = route(self.shared_url, self.up(self.shared_url) if self.shared_url else False,
+                          self.langchat_busy())
+            if where == "wait":
+                log.info("talk: %r -> waiting for LangChat", question)
+                self.push("answer", q=question, a=WAIT_MSG, done=True)
+                return None
+            shared = where == "shared"
+            def ask(msgs, tools=None):
+                if shared:
+                    return self.shared_chat(self.shared_url, self.shared_model, msgs, tools=tools)
+                return self.chat(self.ollama, self.model, msgs, self.keep_alive, tools=tools)
             text, last_push, first, looked = "", 0.0, None, False
             try:
-                pieces = self.chat(self.ollama, self.model, msgs, self.keep_alive, tools=tools)
+                pieces = ask(build_messages(self.history, question, t0, camera),
+                             [LOOK_TOOL] if camera else None)
                 while pieces is not None:
                     stream, pieces = pieces, None
                     for piece in stream:
@@ -276,12 +373,18 @@ class Talk:
                         if isinstance(piece, ToolCall):
                             if piece.name != "look" or looked:
                                 continue     # unknown tool, or a second look: ignore it
+                            if shared:
+                                # The shared model can't see images: no photo, no history.
+                                log.info("talk: %r -> asked for the camera on the shared route",
+                                         question)
+                                self.push("answer", q=question, a=CAMERA_MSG, done=True)
+                                return None
                             looked = True
                             # Answer from the photo alone: with earlier answers in view the
                             # model repeated them over what the new photo showed (8/8 runs).
                             msgs = build_messages([], question, t0, camera)
                             msgs += [piece.message(), self._photo_message(question)]
-                            pieces = self.chat(self.ollama, self.model, msgs, self.keep_alive)
+                            pieces = ask(msgs)
                             break            # answer from the photo, with no tools this time
                         text += piece
                         if first is None:
@@ -290,16 +393,17 @@ class Talk:
                             self.push("answer", q=question, a=tidy(text))
                             last_push = self.clock()
             except (OSError, urllib.error.URLError, RuntimeError, ValueError) as e:
-                log.warning("talk: Ollama failed: %s", e)
-                self.failed("Couldn't reach the model on the PC. Is Ollama running?")
+                log.warning("talk: %s failed: %s", where, e)
+                self.failed(SHARED_FAIL_MSG if shared else
+                            "Couldn't reach the model on the PC. Is Ollama running?")
                 return None
             answer = tidy(text) or "Hmm, I've got nothing for that one."
             self.push("answer", q=question, a=answer, done=True)
             now = self.clock()
             self.history = [h for h in self.history if now - h[2] <= HISTORY_SECONDS][-HISTORY_TURNS + 1:]
             self.history.append((question, answer, now))
-            log.info("talk: %r -> %r (%sfirst words %.1fs, all %.1fs)", question, answer,
-                     "looked, " if looked else "", first or 0, now - t0)
+            log.info("talk: %r -> %r (%s%s, first words %.1fs, all %.1fs)", question, answer,
+                     where, ", looked" if looked else "", first or 0, now - t0)
             return answer
 
     def _photo_message(self, question):

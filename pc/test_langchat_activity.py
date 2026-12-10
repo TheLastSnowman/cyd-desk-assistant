@@ -2,6 +2,8 @@
 
 import json
 import tempfile
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -92,6 +94,42 @@ def test_bad_lines_are_skipped():
         append(path, "not json\n[1,2]\n" + json.dumps({"event": "started"}) + "\n" + rec("started", 9))
         assert a.poll() == "Working on a LangChat task"
         assert list(a.active) == [9]
+
+
+def test_concurrent_poll_and_append_final_state_is_correct():
+    d, path, clock, a = setup()
+    with d:
+        stop_polling = threading.Event()
+
+        def writer():
+            append(path, rec("started", 1))
+            time.sleep(0.005)
+            append(path, rec("tool_start", 2, payload="web_search"))
+            time.sleep(0.005)
+            append(path, rec("done", 1))
+            time.sleep(0.005)
+            append(path, rec("error", 2))     # task 2 ends mid-stream, too
+            time.sleep(0.005)
+            append(path, rec("started", 3))
+
+        def poller():
+            while not stop_polling.is_set():
+                a.poll()
+                time.sleep(0.001)
+
+        w = threading.Thread(target=writer)
+        p = threading.Thread(target=poller)
+        w.start()
+        p.start()
+        w.join()
+        time.sleep(0.02)
+        stop_polling.set()
+        p.join()
+
+        # The clock never moves, so nothing is stale: every task except 3 ends by
+        # an event, so however the threads interleave, the final state is task 3.
+        assert a.poll() == "Working on a LangChat task"
+        assert list(a.active) == [3]
 
 
 if __name__ == "__main__":

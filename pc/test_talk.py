@@ -1,6 +1,12 @@
 """Tests for talk.py. No Ollama and no display: a fake model and a list of packets.
 Run with  python test_talk.py"""
 
+import http.server
+import json
+import threading
+import time
+from contextlib import contextmanager
+
 import talk as T
 
 TOKEN = "test-token-123456"
@@ -190,6 +196,282 @@ def test_other_tools_and_repeat_looks_are_ignored():
     t, _ = make_talk(chat)
     t.look = lambda: shots.append(1) or b"x"
     assert t.answer("Look twice?") == "Done." and shots == [1]
+
+
+# ---- shared-server tests -------------------------------------------------------
+
+def test_route_every_combination():
+    # no URL -> ollama regardless of up/busy
+    for url in ("", None):
+        assert T.route(url, True, False) == "ollama"
+        assert T.route(url, True, True) == "ollama"
+        assert T.route(url, False, False) == "ollama"
+        assert T.route(url, False, True) == "ollama"
+    # URL set, server down -> ollama
+    assert T.route("http://x/v1", False, True) == "ollama"
+    assert T.route("http://x/v1", False, False) == "ollama"
+    # URL set, server up, busy -> wait
+    assert T.route("http://x/v1", True, True) == "wait"
+    # URL set, server up, idle -> shared
+    assert T.route("http://x/v1", True, False) == "shared"
+
+
+@contextmanager
+def fake_sse_server(lines):
+    """Local HTTP server that serves SSE from *lines* on POST /chat/completions
+    and returns 200 "{}" on GET /models. Records the last request body."""
+    shared = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+            shared["body"] = json.loads(raw)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for line in lines:
+                self.wfile.write(line)
+                self.wfile.flush()
+
+        def do_GET(self):
+            if self.path == "/models":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            pass  # silence
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    shared["url"] = "http://127.0.0.1:%d" % port
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield shared
+    finally:
+        server.shutdown()
+
+
+def test_stream_openai_text_and_noise():
+    lines = [
+        b": keep-alive\n",
+        b"\n",
+        b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n',
+        b'data: {"choices":[{"delta":{"content":""}}]}\n',
+        b'data: {"choices":[{"delta":{"reasoning_content":"thinking","content":null}}]}\n',
+        b'data: {"choices":[{"delta":{"content":"world"}}]}\n',
+        b"data: [DONE]\n",
+    ]
+    with fake_sse_server(lines) as srv:
+        result = list(T.stream_openai(srv["url"], "m", [{"role": "user", "content": "hi"}]))
+        assert result == ["Hello ", "world"]
+
+
+def test_stream_openai_tool_call():
+    lines = [
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"look","arguments":"{"}}]}}]}\n',
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a\\": 1"}}]}}]}\n',
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}},{"finish_reason":"tool_calls"}]}\n',
+        b"data: [DONE]\n",
+    ]
+    with fake_sse_server(lines) as srv:
+        result = list(T.stream_openai(srv["url"], "m", [{"role": "user", "content": "hi"}]))
+        assert len(result) == 1
+        tc = result[0]
+        assert isinstance(tc, T.ToolCall)
+        assert tc.name == "look"
+        assert tc.arguments == {"a": 1}
+
+
+def test_stream_openai_empty_arguments():
+    lines = [
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"look","arguments":""}}]}}]}\n',
+        b"data: [DONE]\n",
+    ]
+    with fake_sse_server(lines) as srv:
+        result = list(T.stream_openai(srv["url"], "m", [{"role": "user", "content": "hi"}]))
+        assert len(result) == 1
+        tc = result[0]
+        assert isinstance(tc, T.ToolCall)
+        assert tc.name == "look"
+        assert tc.arguments == {}
+
+
+def test_stream_openai_error_chunk():
+    lines = [
+        b'data: {"error": "boom"}\n',
+    ]
+    with fake_sse_server(lines) as srv:
+        try:
+            list(T.stream_openai(srv["url"], "m", [{"role": "user", "content": "hi"}]))
+            assert False, "should have raised"
+        except RuntimeError as e:
+            assert "boom" in str(e)
+
+
+def test_stream_openai_request_body():
+    lines = [b"data: [DONE]\n"]
+    with fake_sse_server(lines) as srv:
+        msgs = [{"role": "user", "content": "hi"}]
+        # tools=None -> no "tools" key, chat_template_kwargs present
+        list(T.stream_openai(srv["url"], "m", msgs))
+        body = srv["body"]
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "tools" not in body
+
+        # tools set -> "tools" key present
+        list(T.stream_openai(srv["url"], "m", msgs, tools=[{"name": "look"}]))
+        body = srv["body"]
+        assert "tools" in body
+
+        # model "" -> no "model" key
+        list(T.stream_openai(srv["url"], "", msgs))
+        body = srv["body"]
+        assert "model" not in body
+
+
+def test_server_up():
+    lines = [b"data: [DONE]\n"]
+    with fake_sse_server(lines) as srv:
+        assert T.server_up(srv["url"]) is True
+    # nothing listening on port 1
+    assert T.server_up("http://127.0.0.1:1", timeout=0.5) is False
+
+
+# ---- Talk.answer routing tests with fakes -------------------------------------
+
+def make_shared_talk(up_val, busy_val, ollama_pieces=None, shared_pieces=None,
+                     shared_fail=None):
+    """Build a Talk with fake up/busy/chats for routing tests."""
+    sent = []
+    up_calls = []
+    shared_calls = []
+
+    def fake_up(url):
+        up_calls.append(url)
+        return up_val
+
+    def fake_busy():
+        return busy_val
+
+    def fake_ollama(url, model, messages, keep_alive, tools=None):
+        fake_ollama.called = True
+        yield from (ollama_pieces or ["Ollama answer."])
+    fake_ollama.called = False
+
+    def fake_shared(url, model, messages, tools=None):
+        shared_calls.append({"url": url, "model": model, "messages": list(messages)})
+        if shared_fail:
+            raise shared_fail
+        yield from (shared_pieces or ["Shared answer."])
+
+    t = T.Talk(TOKEN, {"model": "m", "shared": {"url": "http://x/v1", "model": "sm"}},
+               sender=sent.append, chat=fake_ollama, shared_chat=fake_shared,
+               up=fake_up)
+    t.langchat_busy = fake_busy
+    return t, sent, up_calls, shared_calls, fake_ollama
+
+
+def test_answer_wait_when_busy():
+    t, sent, up_calls, shared_calls, fake_ollama = make_shared_talk(True, True)
+    assert t.answer("Hello?") is None
+    last = states(sent)[-1]
+    assert last["a"] == T.WAIT_MSG and last["done"] is True
+    assert not fake_ollama.called
+    assert shared_calls == []
+    assert t.history == []
+
+
+def test_answer_shared_when_idle():
+    t, sent, up_calls, shared_calls, fake_ollama = make_shared_talk(True, False)
+    answer = t.answer("Hello?")
+    assert answer == "Shared answer."
+    assert len(shared_calls) == 1
+    sc = shared_calls[0]
+    assert sc["url"] == "http://x/v1"
+    assert sc["model"] == "sm"
+    assert any(m["role"] == "user" and m["content"] == "Hello?" for m in sc["messages"])
+    assert not fake_ollama.called
+    assert len(t.history) == 1
+    assert t.history[0][:2] == ("Hello?", "Shared answer.")
+
+
+def test_answer_not_configured_ignores_up():
+    sent = []
+    up_calls = []
+
+    def fake_up(url):
+        up_calls.append(url)
+        return True
+
+    def fake_ollama(url, model, messages, keep_alive, tools=None):
+        yield from ["Ollama answer."]
+
+    # No "shared" in config
+    t = T.Talk(TOKEN, {"model": "m"}, sender=sent.append, chat=fake_ollama, up=fake_up)
+    answer = t.answer("Hello?")
+    assert answer == "Ollama answer."
+    assert up_calls == []   # up was never called
+
+
+def test_answer_shared_look_gives_camera_msg():
+    t, sent, up_calls, shared_calls, fake_ollama = make_shared_talk(
+        True, False, shared_pieces=[T.ToolCall("look")])
+    shots = []
+    t.look = lambda: shots.append(1) or b"jpeg"
+    t.camera = lambda: True
+    assert t.answer("What do you see?") is None
+    last = states(sent)[-1]
+    assert last["a"] == T.CAMERA_MSG
+    assert shots == []   # look was never called
+    assert t.history == []
+
+
+def test_answer_shared_failure():
+    t, sent, up_calls, shared_calls, fake_ollama = make_shared_talk(
+        True, False, shared_fail=OSError("refused"))
+    assert t.answer("Hello?") is None
+    last = states(sent)[-1]
+    assert last["state"] == "error"
+    assert last["a"] == T.SHARED_FAIL_MSG
+    assert t.history == []
+
+
+def test_listening_warms_only_on_ollama_route():
+    # (a) shared configured and up -> warm_up NOT called
+    t, sent = make_talk(fake_chat([]))
+    t.warm = []
+    real_warm = T.warm_up
+    try:
+        T.warm_up = lambda *a: t.warm.append(a)
+        # Configure shared and set up fake to return True
+        t.shared_url = "http://x/v1"
+        t.up = lambda url: True
+        t.langchat_busy = lambda: False
+        t.listening()
+        time.sleep(0.2)   # let the warm thread finish
+        assert t.warm == []   # warm_up was NOT called (route is "shared")
+    finally:
+        T.warm_up = real_warm
+
+    # (b) no shared config -> warm_up IS called once with (ollama, model, keep_alive)
+    t2, sent2 = make_talk(fake_chat([]))
+    t2.warm = []
+    try:
+        T.warm_up = lambda *a: t2.warm.append(a)
+        # No shared config, so shared_url is ""
+        assert t2.shared_url == ""
+        t2.listening()
+        time.sleep(0.2)   # let the warm thread finish
+        assert len(t2.warm) == 1
+        assert t2.warm[0] == (t2.ollama, t2.model, t2.keep_alive)
+    finally:
+        T.warm_up = real_warm
 
 
 if __name__ == "__main__":
