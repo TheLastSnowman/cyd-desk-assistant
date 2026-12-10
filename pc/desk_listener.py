@@ -14,7 +14,8 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
     GET  /api/usage           -> {"ok", "source", "age", "stale",
                                   "session": {"pct", "resets_in"} | null, "week": {...} | null}
                                  Claude usage limits; see "Claude usage" below
-    GET  /api/pet             -> {"ok", "name", "mood", "note", "battery", "fun", "rest", "age_days"}
+    GET  /api/pet             -> {"ok", "name", "mood", "note", "battery", "fun", "rest", "age_days",
+                                  "streak", "best_streak"}
     POST /api/pet/<action>    -> the same plus "message"; action is charge | play | pet,
                                  and play may add ?score=N (sparks caught or glitches zapped
                                  in the mini-game), optionally &game=zap|sparks

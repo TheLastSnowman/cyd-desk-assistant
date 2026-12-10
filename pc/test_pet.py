@@ -215,6 +215,72 @@ def test_wear_and_growth_view():
     assert top["next_stage_xp"] is None and top["next_unlock"] is None
 
 
+def test_count_care_basics():
+    s = {}
+    s1 = P.count_care(s, "2026-11-24")
+    assert s1["streak"] == 1 and s1["streak_day"] == "2026-11-24" and s1["best_streak"] == 1
+    assert s == {}                                        # the argument is not modified
+    s2 = P.count_care(s1, "2026-11-25")
+    assert s2["streak"] == 2 and s2["best_streak"] == 2
+    again = P.count_care(s2, "2026-11-25")               # same day: unchanged
+    assert again["streak"] == 2 and again["streak_day"] == "2026-11-25"
+    back = P.count_care(s2, "2026-11-24")               # clock went back: unchanged
+    assert back["streak"] == 2 and back["streak_day"] == "2026-11-25" and back["best_streak"] == 2
+
+
+def test_count_care_missed_day_and_edges():
+    s = full(streak=5, streak_day="2026-11-20", best_streak=5)
+    s1 = P.count_care(s, "2026-11-24")                  # a missed day resets, best stays
+    assert s1["streak"] == 1 and s1["best_streak"] == 5 and s1["streak_day"] == "2026-11-24"
+    assert P.count_care(s, "") is s                    # empty day: unchanged
+    assert P.count_care(s, "nope") is s                # garbage day: unchanged
+    bad = full(streak=2, streak_day="not-a-day", best_streak=2)
+    assert P.count_care(bad, "2026-11-24")["streak"] == 1     # garbage streak_day: reset
+    assert P.count_care(full(), "2026-11-24")["streak"] == 1  # no streak_day at all
+
+
+def test_count_care_month_end_and_leap_day():
+    s = P.count_care(full(), "2026-01-31")
+    s = P.count_care(s, "2026-02-01")
+    assert s["streak"] == 2
+    s = P.count_care(full(), "2028-02-28")
+    s = P.count_care(s, "2028-02-29")
+    s = P.count_care(s, "2028-03-01")
+    assert s["streak"] == 3 and s["best_streak"] == 3
+
+
+def test_streak_view():
+    s = {"streak": 5, "streak_day": "2026-11-24", "best_streak": 5}
+    assert P.streak_view(s, "2026-11-24") == 5          # same day
+    assert P.streak_view(s, "2026-11-25") == 5          # not broken yet
+    assert P.streak_view(s, "2026-11-26") == 0          # broken
+    assert P.streak_view(full(), "2026-11-24") == 0     # old save, no fields
+    assert P.streak_view(s, "") == 0 and P.streak_view(s, "junk") == 0
+
+
+def test_act_streak():
+    s, _ = P.act(full(battery=100.0), "charge", NOON, day="2026-11-28")
+    assert s.get("streak", 0) == 0 and s.get("last_care") == 0.0        # no-op: no count
+    s, _ = P.act(full(battery=10.0, fun=50.0), "play", NOON, day="2026-11-28")
+    assert s.get("streak", 0) == 0 and s.get("last_care") == 0.0
+    s, msg = P.act(full(fun=50.0), "pet", NOON, day="2026-11-28")
+    assert s["streak"] == 1 and s["streak_day"] == "2026-11-28" and msg == "Volt beeps happily"
+    s = full(fun=50.0, streak=6, streak_day="2026-11-27", best_streak=6)
+    s, msg = P.act(s, "pet", NOON, day="2026-11-28")
+    assert s["streak"] == 7 and msg == "7 days in a row! Volt loves it"
+    s = full(fun=50.0, xp=14, streak=6, streak_day="2026-11-27", best_streak=6)
+    s, msg = P.act(s, "pet", NOON, day="2026-11-28")
+    assert s["streak"] == 7 and msg == "Volt grew! Now: Young"          # XP news wins
+
+
+def test_old_save_loads_with_streak_zero():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "s.json"
+        path.write_text(json.dumps(full(battery=55.0)), encoding="utf-8")
+        out = P.Pet(path, clock=lambda: NOON).view()
+        assert out["battery"] == 55 and out["streak"] == 0 and out["best_streak"] == 0
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

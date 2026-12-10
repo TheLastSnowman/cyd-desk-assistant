@@ -29,6 +29,7 @@ The mood the display shows is picked here, highest priority first:
 import json
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 
 from presence import BREAK_AFTER, duration
@@ -184,6 +185,53 @@ def growth_view(state):
     }
 
 
+# ---- care streak ---------------------------------------------------------------
+# Days in a row with at least one care that did something. Old save files have no
+# streak fields; they read as 0 / "" / 0 via .get, so new_state and _load stay as they are.
+
+def _parse_day(day):
+    """datetime.date for a "YYYY-MM-DD" day, or None if empty or malformed."""
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def count_care(state, day):
+    """Count today's care toward the streak. Returns a new state; the argument is not
+    modified. Care counts once a day: the same day again, an empty or malformed day,
+    or a clock that went back all leave the streak unchanged. A missed day (or no
+    usable streak_day) starts a new streak of 1."""
+    today = _parse_day(day)
+    if today is None:
+        return state
+    last = _parse_day(state.get("streak_day", ""))
+    if last == today:
+        return state                      # already counted today
+    if last is not None and (today - last).days == 1:
+        streak = state.get("streak", 0) + 1
+    elif last is not None and (today - last).days < 0:
+        return state                      # the clock went back: neither count nor reset
+    else:
+        streak = 1                        # missed day, no streak_day, or a malformed one
+    s = dict(state)
+    s["streak"] = streak
+    s["streak_day"] = day
+    s["best_streak"] = max(state.get("best_streak", 0), streak)
+    return s
+
+
+def streak_view(state, day):
+    """The streak to show on `day`: the stored one when care counted today or yesterday
+    (it hasn't broken yet), else 0. An invalid day or streak_day shows 0."""
+    today = _parse_day(day)
+    last = _parse_day(state.get("streak_day", ""))
+    if today is None or last is None:
+        return 0
+    gap = (today - last).days
+    return state.get("streak", 0) if gap in (0, 1) else 0
+
+
 def game_time(state, seconds, day):
     """Credit `seconds` of gaming together: fun up, and XP per GAME_XP_SECONDS.
     Returns (state, message or "")."""
@@ -210,7 +258,9 @@ def act(state, action, now, score=None, day="", minigame=None):
     """Apply Charge, Play or Pet. Returns (new state, message for the display).
     Care that does something also earns XP (day = local date, for the daily cap); growing
     up or unlocking an item replaces the message. minigame names the mini-game behind a
-    score ("zap" for zap-the-glitches), which only changes the message."""
+    score ("zap" for zap-the-glitches), which only changes the message. The care also
+    counts toward the care streak; every 7th day in a row gets its own message, below
+    the XP news."""
     s = dict(state)
     if action == "charge":
         if s["battery"] >= 99.5:          # shows as 100%
@@ -235,8 +285,13 @@ def act(state, action, now, score=None, day="", minigame=None):
     else:
         raise ValueError(action)
     s["last_care"] = now
+    before = s.get("streak", 0)
+    s = count_care(s, day)
+    streak_msg = ""
+    if s.get("streak", 0) > before and s["streak"] % 7 == 0:
+        streak_msg = f"{s['streak']} days in a row! Volt loves it"
     s, news = award_xp(s, xp_for(action, score), day)
-    return s, news or msg
+    return s, news or streak_msg or msg
 
 
 def mood(state, now, hour, events=(), usage_pct=None, night=(22, 7), work=None, game=None,
@@ -339,6 +394,9 @@ class Pet:
                "age_days": int((now - self.state["born"]) // 86400)}
         out.update({k: round(self.state[k]) for k in NEEDS})
         out.update(growth_view(self.state))
+        day = time.strftime("%Y-%m-%d", self.localtime(now))
+        out["streak"] = streak_view(self.state, day)
+        out["best_streak"] = int(self.state.get("best_streak", 0))
         if message:
             out["message"] = message
         return out

@@ -538,6 +538,7 @@ struct Pet {
   bool ok = false;            // have had at least one reading from the PC
   PetMood mood = PM_IDLE;
   int battery = 0, fun = 0, ageDays = 0;
+  int streak = 0;             // care streak in a row, shown on the Pet tab
   char name[16] = "Volt";
   char note[48] = "";         // why it feels that way, e.g. "Battery low: tap Charge"
   char msg[48] = "";          // answer to the last button, shown for a few seconds
@@ -794,6 +795,7 @@ static void readPet(JsonDocument &doc) {
   pet.battery = doc["battery"] | 0;
   pet.fun = doc["fun"] | 0;
   pet.ageDays = doc["age_days"] | 0;
+  pet.streak = doc["streak"] | 0;
   strlcpy(pet.name, doc["name"] | "Volt", sizeof pet.name);
   strlcpy(pet.note, doc["note"] | "", sizeof pet.note);
   if (!doc["stage"].isNull()) {   // an older listener has no growth: keep Volt Grown
@@ -2512,6 +2514,14 @@ static void drawPetPanel() {
     tft.fillRoundRect(X, 128, 136, 5, 2, C.panel);
     int fill = pet.nextStageXp > 0 ? 136 * constrain(pet.xp, 0, pet.nextStageXp) / pet.nextStageXp : 136;
     if (fill > 0) tft.fillRoundRect(X, 128, max(5, fill), 5, 2, C.accent);
+    if (pet.streak >= 2) {
+      char streakTxt[24];
+      snprintf(streakTxt, sizeof streakTxt, "%d-day streak", pet.streak);
+      tft.setTextColor(C.dim, C.bg8);
+      tft.setTextDatum(TR_DATUM);
+      tft.drawString(streakTxt, X + 136, 136, 1);
+      tft.setTextDatum(TL_DATUM);
+    }
   }
   bool showMsg = (int32_t)(millis() - pet.msgUntil) < 0;
   char hint[48];
