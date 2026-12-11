@@ -54,6 +54,7 @@
 // was heard and Volt's answer on this screen; these only affect how it's shown.
 #define TALK_UI_PORT 8768       // UDP port the PC sends the conversation to (talk.py UI_PORT)
 #define TALK_HOLD_SEC 30        // an answer stays up this long (a tap closes it sooner)
+#define TALK_SHOW_HOLD_SEC 3    // a "show" answer holds this long, then opens the page
 
 // Volt's weather outfits, in degrees F whatever WEATHER_FAHRENHEIT says. Tuned for a
 // mild coast where winter nights reach the 30s-40s and snow almost never falls, so

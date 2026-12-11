@@ -14,7 +14,8 @@ Handshake (text lines):
 Then frames both ways: one type byte, a 4-byte big-endian payload length, the payload.
 
     XIAO -> PC  H  hello, JSON {"fw": version}
-                S  an utterance starts, JSON {"wake": phrase, "rate": 16000}
+                S  an utterance starts, JSON {"wake": phrase, "rate": 16000}; in listen
+                   mode {"wake": "", "rate": 16000, "listen": true}
                 A  audio: 16-bit little-endian mono PCM at that rate
                 E  the utterance ended, JSON {"reason": "silence" | "limit" | "nothing"}
                 I  a photo: the request's id (4 bytes, big-endian), then a JPEG; just
@@ -22,6 +23,10 @@ Then frames both ways: one type byte, a 4-byte big-endian payload length, the pa
                 F  a presence check, every few seconds: JSON {"faces": n, "score": best,
                    "people": n, "pscore": best, "ms": t} (the frame itself stays on the XIAO)
     PC -> XIAO  T  text, JSON {"kind": "heard" | "error", "text": ...}
+                L  listen mode (dictation): JSON {"limit_ms": n, "quiet_ms": n}. The XIAO
+                   records the next thing said without "Hey Volt", sending S with
+                   "listen": true, until quiet_ms of silence or limit_ms (at most 120000);
+                   ignored while it is already streaming
                 P  take a photo, JSON {"id": n}; with "view": "face", send the image the
                    face detector runs on instead (debugging presence)
     both        K  keepalive, empty; each side sends one every KEEPALIVE seconds
@@ -46,7 +51,9 @@ log = logging.getLogger("desk_listener.voice")
 VOICE_PORT = 8767
 KEEPALIVE = 15                 # seconds between keepalives; the link drops after 3 missed
 MAX_FRAME = 512 * 1024         # a camera frame fits; anything bigger is a broken stream
-MAX_UTTERANCE_S = 30           # audio beyond this is dropped (the XIAO stops at 15)
+MAX_UTTERANCE_S = 125          # audio beyond this is dropped (the XIAO stops at 15, or 120 listening)
+LISTEN_LIMIT_MS = 60000        # listen mode (dictation): longest message...
+LISTEN_QUIET_MS = 2000         # ...and the pause that ends it
 RATE = 16000
 FRAME_TYPES = set(b"HSAEKTIF")
 PHOTO_TIMEOUT = 5              # seconds to wait for the camera
@@ -122,12 +129,34 @@ def strip_wake(text):
     return rest[:1].upper() + rest[1:] if rest else ""
 
 
+def heard_wake(text):
+    """True when the transcript starts with the wake phrase (as Whisper hears it). The
+    XIAO sometimes wakes on something else ("Hey, we'll turn it on..."); talk.py then
+    still answers, but won't type anything into the PC."""
+    return bool(_WAKE.match((text or "").strip()))
+
+
+def accepts_woke(fn):
+    """Whether an on_prompt callback takes the third, woke argument (older ones take
+    (text, seconds) only)."""
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
+        return True
+    return "woke" in inspect.signature(fn).parameters or len(
+        [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 3
+
+
 class Utterance:
     """The audio of one prompt, capped at MAX_UTTERANCE_S."""
 
-    def __init__(self, rate=RATE, wake=""):
+    def __init__(self, rate=RATE, wake="", listen=False):
         self.rate = rate if isinstance(rate, int) and 8000 <= rate <= 48000 else RATE
         self.wake = wake if isinstance(wake, str) else ""
+        self.listen = listen is True     # listen mode: a message to type, not a prompt
         self.pcm = bytearray()
         self.limit = self.rate * 2 * MAX_UTTERANCE_S
         self.started = time.monotonic()
@@ -183,8 +212,10 @@ class VoiceHub:
 
     def __init__(self, transcriber, on_prompt=None):
         self.transcriber = transcriber
-        self.on_prompt = on_prompt       # called with (text, seconds) from the link's thread
+        self.on_prompt = on_prompt       # called with (text, seconds[, woke]) from the link's thread
         self.on_listen = None            # "Hey Volt" heard; audio is coming
+        self.on_dictation = None         # called with the text of a listen-mode utterance
+        self.dictation_transcriber = None   # for listen mode; None: use transcriber
         self.on_idle = None              # woke, but nothing worth answering was said
         self.on_error = None             # called with a message for the display
         self.on_faces = None             # called with the 'F' frame's dict after each presence check
@@ -218,8 +249,15 @@ class VoiceHub:
         except OSError:
             return False
 
+    def listen(self, limit_ms=LISTEN_LIMIT_MS, quiet_ms=LISTEN_QUIET_MS):
+        """Ask the XIAO to record the next thing said, without "Hey Volt" (an 'L' frame).
+        False if no XIAO is connected."""
+        return self.send("L", {"limit_ms": int(limit_ms), "quiet_ms": int(quiet_ms)})
+
     def heard(self, utt):
         """Transcribe a finished utterance and pass the prompt on."""
+        if utt.listen:
+            return self._dictation(utt)
         if utt.seconds < 0.3:
             self._call(self.on_idle)
             return None
@@ -233,14 +271,39 @@ class VoiceHub:
             return None
         stt = time.monotonic() - t
         text = strip_wake(raw)
-        log.info("voice: %.1fs of audio -> %r (%.2fs)", utt.seconds, raw, stt)
+        # Only a word count: a prompt can carry a message to type ("tell Claude ..."),
+        # and dictated text is never logged.
+        log.info("voice: %.1fs of audio -> %d words%s (%.2fs)", utt.seconds, len(raw.split()),
+                 "" if heard_wake(raw) else ", no wake phrase", stt)
         self.last = {"text": text, "at": time.time(), "audio_s": round(utt.seconds, 1),
                      "stt_s": round(stt, 2)}
         self.send("T", {"kind": "heard", "text": text})
         if text:
-            self._call(self.on_prompt, text, utt.seconds)
+            if self.on_prompt and accepts_woke(self.on_prompt):
+                self._call(self.on_prompt, text, utt.seconds, heard_wake(raw))
+            else:
+                self._call(self.on_prompt, text, utt.seconds)
         else:
             self._call(self.on_idle)
+        return text
+
+    def _dictation(self, utt):
+        """A listen-mode utterance: a message to type. Its words are never logged or
+        kept here, only how long it was."""
+        text = ""
+        if utt.seconds >= 0.3:
+            t = time.monotonic()
+            try:
+                stt = self.dictation_transcriber or self.transcriber
+                text = stt.transcribe(utt.pcm, utt.rate).strip()
+            except Exception as e:
+                log.warning("voice: transcription failed: %s", e)
+                self._call(self.on_error, "Couldn't make out the words (Whisper failed on the PC).")
+                return None
+            log.info("voice: %.1fs of dictation -> %d words (%.2fs)", utt.seconds,
+                     len(text.split()), time.monotonic() - t)
+        self.send("T", {"kind": "heard", "text": f"(dictation, {len(text.split())} words)"})
+        self._call(self.on_dictation, text)
         return text
 
     def snapshot(self, timeout=PHOTO_TIMEOUT, view=None):
@@ -356,8 +419,10 @@ def make_voice_handler(token, hub):
                             log.info("voice: hello %s", parse_json(payload))
                         elif kind == "S":
                             info = parse_json(payload)
-                            utt = Utterance(info.get("rate", RATE), info.get("wake", ""))
-                            hub.listening()
+                            utt = Utterance(info.get("rate", RATE), info.get("wake", ""),
+                                            info.get("listen") is True)
+                            if not utt.listen:   # listen mode already shows "Go ahead"
+                                hub.listening()
                         elif kind == "I":
                             hub.photo(payload)
                         elif kind == "F":
@@ -375,6 +440,10 @@ def make_voice_handler(token, hub):
                         elif kind == "E" and utt is not None:
                             reason = parse_json(payload).get("reason", "?")
                             done, utt = utt, None
+                            if reason == "nothing" and done.listen:
+                                log.info("voice: listen mode, but nothing was said")
+                                hub._call(hub.on_dictation, "")
+                                continue
                             if reason == "nothing":
                                 log.info("voice: woke but heard nothing")
                                 hub.nothing()
@@ -398,9 +467,10 @@ def _read_line(sock, limit=200):
     return bytes(buf).rstrip(b"\r\n")
 
 
-def _preload(transcriber):
+def _preload(*transcribers):
     try:
-        transcriber._load()
+        for t in transcribers:
+            t._load()
     except Exception as e:   # faster-whisper missing: say so once, at startup
         log.warning("voice: Whisper unavailable (%s); prompts won't be transcribed", e)
 
@@ -426,6 +496,11 @@ def start(token, cfg):
     words = ["Volt"] + [w for w in cfg.get("words", []) if isinstance(w, str)]
     prompt = cfg.get("prompt") or f"Hey Volt. Words you may hear: {', '.join(words)}."
     hub = VoiceHub(Transcriber(cfg.get("whisper_model", "base"), prompt))
+    # Dictation is longer, free speech where base garbles names ("rain view or" for
+    # RainViewer); small got a 10 s test message word-perfect in ~1.8 s on the CPU.
+    # No "Hey Volt" in its prompt: listen mode has no wake phrase.
+    hub.dictation_transcriber = Transcriber(cfg.get("dictation_whisper_model", "small"),
+                                            f"Words you may hear: {', '.join(words)}.")
     try:
         server = VoiceServer(("0.0.0.0", port), make_voice_handler(token, hub))
     except OSError as e:
@@ -434,7 +509,9 @@ def start(token, cfg):
     hub.port = port
     hub.rotate = cfg.get("camera_rotate", 90)   # 90: how the Volt case holds the XIAO
     # Load Whisper now, not on the first prompt (that one took ~10 s to answer otherwise).
-    threading.Thread(target=_preload, args=(hub.transcriber,), name="whisper-load", daemon=True).start()
+    threading.Thread(target=_preload, args=(hub.transcriber, hub.dictation_transcriber),
+                     name="whisper-load", daemon=True).start()
     threading.Thread(target=server.serve_forever, name="voice", daemon=True).start()
-    log.info("voice link on TCP %d (whisper %s)", port, hub.transcriber.model_name)
+    log.info("voice link on TCP %d (whisper %s, dictation %s)", port, hub.transcriber.model_name,
+             hub.dictation_transcriber.model_name)
     return hub

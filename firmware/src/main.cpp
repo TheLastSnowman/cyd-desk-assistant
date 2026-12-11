@@ -135,6 +135,7 @@ struct Dial {
 struct Usage {
   bool ok = false;
   char msg[48] = "";
+  char note[48] = "";   // e.g. "Sign in again: run claude, then /login"; "" = none
   Dial session, week;
   uint32_t fetchedMs = 0;
 } usage;
@@ -399,12 +400,17 @@ static String pcUrl(const char *path) {
   return String("http://") + pcHost + ":" + pcPort + path;
 }
 
+// Defined after fetchStats() (it needs wmoText/rainText); fetchButtons() calls it when the
+// PC comes back so Volt knows the weather again without waiting for the next refresh.
+static void pushWeather();
+
 static bool fetchButtons() {
   if (pcHost.isEmpty()) {
     pcOk = false;
     strcpy(pcMsg, "Looking for the PC listener...");
     return false;
   }
+  bool wasOk = pcOk;
   HTTPClient http;
   http.setTimeout(4000);
   http.begin(pcUrl("/api/buttons"));
@@ -433,6 +439,9 @@ static bool fetchButtons() {
   }
   if (!pcOk) pcMsg[0] = 0;  // clear a stale "not reachable" message
   pcOk = true;
+  // The PC came back (e.g. after a listener restart): let Volt know the weather again
+  // without waiting up to 15 minutes for the next refresh.
+  if (!wasOk) pushWeather();
   return true;
 }
 
@@ -465,6 +474,7 @@ static void fetchUsage() {
   http.end();
   if (err) { strcpy(usage.msg, "PC sent bad JSON"); return; }
   if (!(doc["ok"] | false)) { strlcpy(usage.msg, doc["message"] | "No usage data", sizeof usage.msg); return; }
+  strlcpy(usage.note, doc["note"] | "", sizeof usage.note);
   readDial(doc["session"], usage.session);
   readDial(doc["week"], usage.week);
   usage.fetchedMs = millis();
@@ -515,6 +525,39 @@ static void fetchStats() {
     stats.hist[stats.histN++] = constrain(v | 0, 0, 100);
   }
   stats.ok = true;
+}
+
+// POST the last good weather to the listener (desk_listener.py /api/weather) so Volt can
+// answer weather questions. The strings come from wmoText()/rainText(), so Volt says
+// exactly what the screen shows. A failed POST is ignored; the next refresh (or the next
+// time the PC comes back, see fetchButtons()) sends again.
+static void pushWeather() {
+  if (!wx.ok || pcHost.isEmpty()) return;
+  char rain[48];
+  rainText(rain, sizeof rain);
+  JsonDocument doc;
+  doc["temp"] = roundf(wx.temp);
+  doc["unit"] = WEATHER_FAHRENHEIT ? "F" : "C";
+  doc["conditions"] = wmoText(wx.code);
+  doc["hi"] = roundf(wx.hi);
+  doc["lo"] = roundf(wx.lo);
+  doc["rain_pct"] = wx.rainPct;
+  doc["humidity"] = wx.humidity;
+  doc["wind"] = roundf(wx.wind);
+  doc["wind_unit"] = WEATHER_FAHRENHEIT ? "mph" : "km/h";
+  doc["rain"] = rain;
+  String body;
+  serializeJson(doc, body);
+  HTTPClient http;
+  http.setConnectTimeout(2000);
+  http.setTimeout(3000);
+  http.begin(pcUrl("/api/weather"));
+  http.addHeader("X-Token", PC_TOKEN);
+  http.addHeader("Content-Type", "application/json");
+  int status = http.POST(body);
+  if (status < 0) needDiscover = true;  // no answer at all: the PC may have moved
+  else if (status != 200) Serial.printf("Weather POST: HTTP %d\n", status);
+  http.end();
 }
 
 static void pressButton(int i) {
@@ -942,6 +985,9 @@ static void drawUsage() {
   centerText("Claude usage", W / 2, 0, 2, C.dim, C.bg);
   drawDial(W / 4, "5-hour", usage.session);
   drawDial(3 * W / 4, "Week", usage.week);
+  // Under the dials: why they may be going stale (the PC's sign-in expired, say).
+  tft.fillRect(0, 188, W, TAB_Y - 188, C.bg);
+  if (usage.note[0]) centerText(usage.note, W / 2, 192, 1, C.warn, C.bg);
 }
 
 static void drawClock() {
@@ -3257,6 +3303,8 @@ static void updateBacklight() {
 // as the model writes, until done), idle (nothing was said) and error. Each one carries
 // the whole state, so only the newest matters. Checking for them costs the loop nothing,
 // and the screen takes over from whatever tab (or the idle face) was showing.
+static void handleTap(int x, int y);   // openPage() reuses the tap path
+
 namespace talk {
 WiFiUDP udp;
 bool open_ = false;     // socket bound
@@ -3264,7 +3312,39 @@ bool active = false;    // the conversation screen is showing
 uint32_t lastSeq = 0, lastMsgMs = 0, closeAt = 0;
 String state, q, a;
 bool done = false;
+String pendingPage;     // the page to open when the hold ends ("" = none)
 int answerY = 0;        // where the answer starts, for redrawing only it
+
+// The middle of the tab a Screen occupies, so the tap lands right whatever
+// TAB_COUNT is (USAGE_TAB 0 leaves three tabs, 1 leaves four).
+int tabX(Screen s) {
+  for (int i = 0; i < TAB_COUNT; i++)
+    if (TABS[i] == s) return i * (W / TAB_COUNT) + W / TAB_COUNT / 2;
+  return W / 2;   // not a tab; can't happen
+}
+
+// Open the page the model asked for, through the same code a tap runs, so the radar
+// starts loading and the memory of the page being left is freed.
+void openPage() {
+  if (pendingPage == "weather") {
+    if (screen != SCR_CLOCK) handleTap(tabX(SCR_CLOCK), TAB_Y + 2);
+    if (clockSub != CLK_WEATHER) handleTap(W / 4, SUB_Y + 2);
+  } else if (pendingPage == "radar") {
+    if (screen != SCR_CLOCK) handleTap(tabX(SCR_CLOCK), TAB_Y + 2);
+    if (clockSub != CLK_RADAR) handleTap(3 * W / 4, SUB_Y + 2);
+  } else if (pendingPage == "usage") {
+#if USAGE_TAB
+    if (screen != SCR_USAGE) handleTap(tabX(SCR_USAGE), TAB_Y + 2);
+#endif
+  } else if (pendingPage == "monitor" || pendingPage == "controls") {
+    if (screen != SCR_PC) handleTap(tabX(SCR_PC), TAB_Y + 2);
+    if (pendingPage == "monitor" && pcSub != PC_MONITOR) handleTap(W / 4, SUB_Y + 2);
+    if (pendingPage == "controls" && pcSub != PC_CONTROLS) handleTap(3 * W / 4, SUB_Y + 2);
+  } else if (pendingPage == "pet") {
+    if (screen != SCR_PET) handleTap(tabX(SCR_PET), TAB_Y + 2);
+  }
+  pendingPage = "";
+}
 
 void begin() {
   if (!open_) open_ = udp.begin(TALK_UI_PORT);
@@ -3305,7 +3385,8 @@ void drawAnswer() {
 void draw() {
   tft.fillScreen(C.bg);
   uint16_t amber = rgb(255, 170, 40);
-  const char *title = state == "listening" ? "Listening..." : state == "thinking" ? "Thinking..."
+  const char *title = state == "listening" || state == "dictate" ? "Listening..."
+                    : state == "thinking" ? "Thinking..."
                     : state == "looking" ? "Looking..."
                     : state == "error" ? "Hmm..." : "Volt";
   tft.fillCircle(20, 19, 7, state == "error" ? C.warn : amber);
@@ -3366,6 +3447,7 @@ void poll() {
   String st = doc["state"] | "";
   String nq = doc["q"] | "";
   if (st == "idle") {
+    pendingPage = "";   // a new conversation or the end of one cancels a pending page
     if (active) close();
     return;
   }
@@ -3374,14 +3456,33 @@ void poll() {
   q = nq;
   a = doc["a"] | "";
   done = doc["done"] | false;
+  String sp = doc["show"] | "";
+  // Only the six known names, and usage only when the tab exists.
+  if (sp == "usage" && !USAGE_TAB) sp = "";
+  else if (sp != "weather" && sp != "radar" && sp != "usage" &&
+           sp != "monitor" && sp != "controls" && sp != "pet") sp = "";
+  pendingPage = sp;
   show();
   if (onlyAnswer) drawAnswer();
   else draw();
-  closeAt = millis() + (done ? TALK_HOLD_SEC * 1000UL : 45000UL);   // a stuck "thinking" gives up
+  uint32_t hold = done ? (pendingPage.length() ? TALK_SHOW_HOLD_SEC : TALK_HOLD_SEC) * 1000UL
+                       : 45000UL;
+  closeAt = millis() + hold;   // a stuck "thinking" gives up
+}
+
+// A tap during the hold opens the page right away (the loop calls this before close()).
+void tapClose() {
+  close();
+  openPage();
 }
 
 void step() {
-  if (active && (int32_t)(millis() - closeAt) >= 0) close();
+  if (active) {
+    if ((int32_t)(millis() - closeAt) >= 0) {
+      close();
+      openPage();
+    }
+  }
 }
 }  // namespace talk
 
@@ -3583,8 +3684,8 @@ void loop() {
     bool wasDim = backlightLevel < BRIGHT_DAY;
     lastTouchMs = now;
     updateBacklight();
-    if (talk::active) {  // a tap closes the conversation
-      talk::close();
+    if (talk::active) {  // a tap closes the conversation; a held "show" opens its page now
+      talk::tapClose();
     } else if (face::active) {  // any tap leaves the face and shows the clock again
       face::stop();
       tft.fillScreen(C.bg);
@@ -3633,6 +3734,7 @@ void loop() {
 
   if (ws == WL_CONNECTED && (int32_t)(now - nextWeather) >= 0) {
     bool ok = fetchWeather();
+    if (ok) pushWeather();  // a failed POST is ignored; the next refresh sends again
     nextWeather = now + (ok ? WEATHER_EVERY_MIN * 60000UL : WEATHER_RETRY_SEC * 1000UL);
     if (screen == SCR_CLOCK && clockSub == CLK_WEATHER && !face::active) drawWeather();
   }

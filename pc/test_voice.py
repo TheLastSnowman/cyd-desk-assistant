@@ -194,6 +194,136 @@ def test_link_bad_auth_closes():
         server.server_close()
 
 
+def test_heard_wake():
+    for t in ("Hey Volt, what time is it?", "hey volt", "Hey Vault. Show me the radar.",
+              "  Hi Bolt, type hello"):
+        assert V.heard_wake(t), t
+    for t in ("Hey, we'll turn it on for the demo.", "Volt, what time is it?", "", None,
+              "They said hey volt yesterday"):
+        assert not V.heard_wake(t), t
+
+
+def test_hub_passes_woke_and_keeps_two_argument_callbacks():
+    def run(transcript, cb):
+        hub = V.VoiceHub(FakeTranscriber(transcript), on_prompt=cb)
+        hub.attach("1.2.3.4", lambda b: None)
+        u = V.Utterance()
+        u.add(b"\x00" * 32000)
+        hub.heard(u)
+
+    got = []
+    run("Hey Volt, type hello", lambda text, seconds, woke: got.append((text, woke)))
+    run("Hey, we'll turn it on for the demo.", lambda text, seconds, woke=True: got.append((text, woke)))
+    assert got == [("Type hello", True), ("Hey, we'll turn it on for the demo.", False)]
+    old = []
+    run("Hey Volt, hi", lambda text, seconds: old.append(text))   # an older two-argument callback
+    assert old == ["Hi"]
+
+    class Talkish:
+        def prompt(self, text, seconds=0.0, woke=True):
+            got.append(("method", woke))
+    run("Hey, nothing", Talkish().prompt)
+    assert got[-1] == ("method", False)
+
+
+def test_listen_frame_and_dictation():
+    hub = V.VoiceHub(FakeTranscriber("Hey Volt, the radar freezes on the first frame."))
+    assert hub.listen() is False                       # no XIAO connected
+    sent = []
+    hub.attach("1.2.3.4", sent.append)
+    assert hub.listen() is True
+    frame = sent[-1]          # PC -> XIAO frames aren't FrameReader's (it reads the XIAO's)
+    assert frame[:1] == b"L" and json.loads(frame[5:]) == {"limit_ms": 60000, "quiet_ms": 2000}
+    got, prompts = [], []
+    hub.on_dictation = got.append
+    hub.on_prompt = lambda text, seconds: prompts.append(text)
+    u = V.Utterance(listen=True)
+    u.add(b"\x00" * 32000)
+    hub.heard(u)
+    assert got == ["Hey Volt, the radar freezes on the first frame."] and prompts == []
+    kind, payload = V.FrameReader().feed(sent[-1])[0]   # the XIAO's log gets no words
+    assert json.loads(payload) == {"kind": "heard", "text": "(dictation, 9 words)"}
+    assert hub.last is None                              # not kept as the last prompt
+    short = V.Utterance(listen=True)
+    hub.heard(short)                                     # nothing said: an empty dictation
+    assert got[-1] == ""
+    assert V.Utterance().listen is False and V.Utterance(listen="yes").listen is False
+    assert V.MAX_UTTERANCE_S * 1000 >= 120000
+
+
+def test_link_listen_mode_end_to_end():
+    """Listen mode over a real socket: S with listen, audio, E; then a 'nothing' one."""
+    fake = FakeTranscriber("the build passed")
+    hub = V.VoiceHub(fake)
+    got, woke, prompts = [], [], []
+    hub.on_dictation = got.append
+    hub.on_listen = lambda: woke.append(1)
+    hub.on_prompt = lambda text, seconds: prompts.append(text)
+    server = V.VoiceServer(("127.0.0.1", 0), V.make_voice_handler(TOKEN, hub))
+    import threading
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        s = socket.create_connection(server.server_address, timeout=5)
+        f = s.makefile("rb")
+        nonce = f.readline().split()[1].decode()
+        s.sendall(f"AUTH {V.auth_mac(TOKEN, nonce)}\n".encode())
+        assert f.readline() == b"OK\n"
+        s.sendall(V.encode_frame("S", {"rate": 16000, "wake": "", "listen": True})
+                  + V.encode_frame("A", b"\x00" * 32000) + V.encode_frame("E", {"reason": "silence"})
+                  + V.encode_frame("S", {"rate": 16000, "wake": "", "listen": True})
+                  + V.encode_frame("E", {"reason": "nothing"}))
+        for _ in range(100):
+            if len(got) == 2:
+                break
+            time.sleep(0.02)
+        assert got == ["the build passed", ""], got
+        assert woke == [] and prompts == []          # not a prompt, and no "listening" screen
+        f.close()
+        s.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dictation_uses_its_own_transcriber():
+    hub = V.VoiceHub(FakeTranscriber("Hey Volt, what's up?"))
+    hub.attach("1.2.3.4", lambda b: None)
+    hub.dictation_transcriber = FakeTranscriber("the RainViewer fetch in radar.py")
+    got = []
+    hub.on_dictation = got.append
+    u = V.Utterance(listen=True)
+    u.add(b"\x00" * 32000)
+    hub.heard(u)
+    assert got == ["the RainViewer fetch in radar.py"] and hub.transcriber.calls == []
+    p = V.Utterance()
+    p.add(b"\x00" * 32000)
+    hub.on_prompt = lambda text, seconds: got.append(text)
+    hub.heard(p)                                   # prompts keep the fast model
+    assert got[-1] == "What's up?" and len(hub.dictation_transcriber.calls) == 1
+
+
+def test_heard_logs_no_words():
+    import logging
+    records = []
+    h = logging.Handler()
+    h.emit = lambda r: records.append(r.getMessage())
+    V.log.addHandler(h)
+    old = V.log.level
+    V.log.setLevel(logging.DEBUG)
+    try:
+        for said in ("Hey Volt, tell Claude the secret plan", "Hey, the secret plan"):
+            hub = V.VoiceHub(FakeTranscriber(said), on_prompt=lambda t, s: None)
+            u = V.Utterance()
+            u.add(b"\x00" * 32000)
+            hub.heard(u)
+    finally:
+        V.log.removeHandler(h)
+        V.log.setLevel(old)
+    text = "\n".join(records)
+    assert "secret" not in text, text
+    assert "-> 7 words (" in text and "-> 4 words, no wake phrase (" in text, text
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

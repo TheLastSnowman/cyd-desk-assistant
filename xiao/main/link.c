@@ -209,6 +209,14 @@ static void on_frame(char type, const unsigned char *p, size_t len) {
         cJSON_Delete(j);
         return;
     }
+    if (type == 'L') {          // listen mode: record the next thing said (dictation)
+        cJSON *j = cJSON_ParseWithLength((const char *)p, len);
+        cJSON *lim = cJSON_GetObjectItem(j, "limit_ms"), *q = cJSON_GetObjectItem(j, "quiet_ms");
+        audio_listen(cJSON_IsNumber(lim) ? (int)lim->valuedouble : 60000,
+                     cJSON_IsNumber(q) ? (int)q->valuedouble : 2000);
+        cJSON_Delete(j);
+        return;
+    }
     if (type != 'T') return;   // 'K' keepalives just count as life
     cJSON *j = cJSON_ParseWithLength((const char *)p, len);
     cJSON *kind = cJSON_GetObjectItem(j, "kind"), *text = cJSON_GetObjectItem(j, "text");

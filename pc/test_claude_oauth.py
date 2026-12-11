@@ -157,6 +157,95 @@ def test_poller_keeps_last_good_result_on_error():
     assert r["session"]["pct"] == 10.0 and r["session"]["at"] == NOW and "week" not in r
 
 
+def _raises(fn, cls):
+    try:
+        fn()
+    except co.UsageError as e:
+        assert type(e) is cls, f"{type(e).__name__} is not {cls.__name__}: {e}"
+        return
+    raise AssertionError(f"expected {cls.__name__}")
+
+
+def test_sign_in_problems_are_sign_in_errors():
+    # Rejected refresh (400 invalid_grant, 401) and a missing token need a new sign-in.
+    for code in (400, 401):
+        with tempfile.TemporaryDirectory() as d:
+            p = write(d, creds(NOW - 10))
+            exc = urllib.error.HTTPError(co.TOKEN_URL, code, "bad", {}, None)
+            _raises(lambda: co.access_token(p, NOW, FakePost(exc=exc)), co.SignInError)
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / ".credentials.json"
+        p.write_text(json.dumps({"claudeAiOauth": {}}))
+        _raises(lambda: co.access_token(p, NOW, FakePost(REPLY)), co.SignInError)
+    # Anything else is passing trouble, not a sign-in problem; never signed in isn't either.
+    for exc in (urllib.error.HTTPError(co.TOKEN_URL, 429, "slow", {}, None),
+                urllib.error.HTTPError(co.TOKEN_URL, 503, "down", {}, None),
+                urllib.error.URLError("down")):
+        with tempfile.TemporaryDirectory() as d:
+            p = write(d, creds(NOW - 10))
+            _raises(lambda: co.access_token(p, NOW, FakePost(exc=exc)), co.UsageError)
+    with tempfile.TemporaryDirectory() as d:
+        _raises(lambda: co.access_token(Path(d) / "none.json", NOW, FakePost(REPLY)), co.UsageError)
+
+
+def test_expired_refresh_token_is_not_sent():
+    with tempfile.TemporaryDirectory() as d:
+        data = creds(NOW - 10)
+        data["claudeAiOauth"]["refreshTokenExpiresAt"] = int((NOW - 1) * 1000)
+        p = write(d, data)
+        post = FakePost(REPLY)
+        _raises(lambda: co.access_token(p, NOW, post), co.SignInError)
+        assert post.calls == []
+        # Still valid: refreshed as usual.
+        data["claudeAiOauth"]["refreshTokenExpiresAt"] = int((NOW + 86400) * 1000)
+        p = write(d, data)
+        assert co.access_token(p, NOW, FakePost(REPLY)) == "new-access"
+        # A valid access token is used even if the refresh token has expired.
+        data = creds(NOW + 9000)
+        data["claudeAiOauth"]["refreshTokenExpiresAt"] = int((NOW - 1) * 1000)
+        p = write(d, data)
+        assert co.access_token(p, NOW, FakePost(REPLY)) == "old-access"
+
+
+def test_revoked_token_on_usage_request_is_sign_in_error():
+    with tempfile.TemporaryDirectory() as d:
+        p = write(d, creds(NOW + 9000))
+
+        def get(req, code):
+            raise urllib.error.HTTPError(co.USAGE_URL, code, "x", {}, None)
+        _raises(lambda: co.fetch_usage(p, NOW, FakePost(REPLY), lambda r: get(r, 401)), co.SignInError)
+        _raises(lambda: co.fetch_usage(p, NOW, FakePost(REPLY), lambda r: get(r, 429)), co.UsageError)
+
+
+def test_sign_in_note_reaches_the_usage_tab_and_clears():
+    state = {"fail": None}
+
+    def fetch():
+        if state["fail"]:
+            raise state["fail"]
+        return {"session": {"pct": 10.0, "resets_at": None}, "week": None}
+    poller = dl.AccountPoller(fetch=fetch)
+    missing = "C:/no/such/payload.json"
+    poller.poll_once(now=NOW)
+    assert "note" not in dl.read_usage(NOW, missing, [], account=poller)
+    state["fail"] = co.UsageError("Usage request rejected (HTTP 429)")   # passing trouble: no note
+    poller.poll_once(now=NOW + 60)
+    assert "note" not in dl.read_usage(NOW + 60, missing, [], account=poller)
+    state["fail"] = co.SignInError("Token refresh rejected (HTTP 400); run `claude` and /login")
+    poller.poll_once(now=NOW + 120)
+    u = dl.read_usage(NOW + 120, missing, [], account=poller)
+    assert u["ok"] and u["note"] == co.SIGN_IN_MSG and u["session"]["pct"] == 10
+    assert len(co.SIGN_IN_MSG) <= 47   # the display's note buffer
+    state["fail"] = None
+    poller.poll_once(now=NOW + 180)
+    assert "note" not in dl.read_usage(NOW + 180, missing, [], account=poller)
+    # Nothing to show at all: the note becomes the message.
+    empty = dl.AccountPoller(fetch=lambda: (_ for _ in ()).throw(co.SignInError("x")))
+    empty.poll_once(now=NOW)
+    _eq = dl.read_usage(NOW, missing, [], account=empty)
+    assert _eq == {"ok": False, "message": co.SIGN_IN_MSG}, _eq
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

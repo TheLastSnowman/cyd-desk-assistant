@@ -149,6 +149,8 @@ It reads the token from `desk_config.json`, keeps track of which sessions are st
 
 Whisper runs on the CPU (int8), on purpose: the GPU stays free for the local model that will answer, and faster-whisper's GPU support is NVIDIA-only anyway. It loads when the listener starts, and a few seconds of speech take about half a second with the `base` model. Its first load downloads the model (about 145 MB).
 
+**Nothing you say is logged.** The listener's log records how long each prompt was and how many words it had, plus Volt's answer, never your words. A prompt can be a message for Volt to type ("tell Claude ..."), and that is only known once the model has answered.
+
 Optional, in `desk_config.json`:
 
 ```json
@@ -156,6 +158,9 @@ Optional, in `desk_config.json`:
 ```
 
 - `whisper_model`: `tiny`, `base` (default) or `small`; bigger is more accurate and slower.
+- `dictation_whisper_model`: the model for dictated messages, `small` by default. They are
+  longer free speech, where `base` gets names wrong; `small` takes about 2 s for a 10 s
+  message on a desktop CPU.
 - `words`: names Whisper should expect, so it spells them right ("Volt" is always included).
 - `port`: the voice link's TCP port (8767). `"voice": false` turns the link off. **Without a XIAO**, either leave faster-whisper uninstalled or set `"voice": false`, so the listener doesn't load Whisper for nothing.
 
@@ -197,6 +202,7 @@ Optional, in `desk_config.json`:
 **Live from your Claude account (the main source).** Once a minute, `pc/claude_oauth.py` asks Anthropic for the same numbers `/usage` shows, using Claude Code's sign-in token from `~/.claude/.credentials.json`. The Claude desktop app signs in separately and never renews that file, so when its access token has expired, the listener refreshes it the way Claude Code does. It then writes both new tokens back to the same file, keeping every other field, so the CLI keeps working.
 
 - **Each refresh replaces the refresh token.** If the CLI and the listener ever refresh at the same moment, one of them could be signed out. Run `claude` and `/login` to fix it.
+- **The sign-in itself expires too.** The refresh token has its own expiry (a few weeks), after which only signing in again works. When that happens, or Anthropic refuses the token, the Usage tab shows *Sign in again: run claude, then /login* in red under the dials, which keep their last numbers until they go stale. Run `claude`, type `/login`, and the note clears within a minute.
 - **Race protection:** the file is re-read before each refresh, and the listener only refreshes an expired token.
 - **Undocumented endpoints:** these are the ones Claude Code itself calls, not a published API, so they could change.
 - **No tokens in the log:** they are never logged or sent to the display.

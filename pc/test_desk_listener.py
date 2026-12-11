@@ -443,6 +443,120 @@ def test_log_finished_records_exit_code_and_output():
     assert bad.levelno == logging.WARNING and "exit 3: cmd3" in bad.getMessage() and "said 3" in bad.getMessage()
 
 
+def _weather_server():
+    """Start a listener on a free port; returns (server, base_url)."""
+    f = Fake(state=False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _weather_post(base, body, token=TOKEN):
+    req = urllib.request.Request(base + "/api/weather", method="POST", data=json.dumps(body).encode(),
+                                 headers={"X-Token": token} if token else {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+WEATHER_DATA = {"temp": 41, "hi": 48, "lo": 35, "rain_pct": 60, "humidity": 80,
+                "wind": 8, "unit": "F", "wind_unit": "mph", "conditions": "Partly Cloudy"}
+
+
+def test_weather_conditions_required():
+    # Missing or empty conditions is a 400 and keeps the previous report (the endpoint
+    # must not accept a report Volt would read out with a hole in the sentence).
+    server, base = _weather_server()
+    real_weather = dl.WEATHER
+    try:
+        assert _weather_post(base, WEATHER_DATA)[0] == 200
+        no_conds = {k: v for k, v in WEATHER_DATA.items() if k != "conditions"}
+        for bad in (no_conds, {**WEATHER_DATA, "conditions": ""}, {**WEATHER_DATA, "conditions": "   "}):
+            assert _weather_post(base, bad)[0] == 400, bad
+            assert dl.WEATHER[0] == WEATHER_DATA
+    finally:
+        server.shutdown()
+        dl.WEATHER = real_weather
+
+
+def test_weather_rain_optional():
+    # rain may be missing or empty; everything else about the report is accepted.
+    server, base = _weather_server()
+    real_weather = dl.WEATHER
+    try:
+        assert _weather_post(base, {k: v for k, v in WEATHER_DATA.items() if k != "rain"})[0] == 200
+        assert "rain" not in dl.WEATHER[0]
+        assert _weather_post(base, {**WEATHER_DATA, "rain": ""})[0] == 200
+        assert dl.WEATHER[0]["rain"] == ""
+    finally:
+        server.shutdown()
+        dl.WEATHER = real_weather
+
+
+def test_weather_endpoint_and_wiring():
+    f = Fake(state=False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    real_weather = dl.WEATHER
+    try:
+        def post(path, body, token=TOKEN):
+            req = urllib.request.Request(base + path, method="POST", data=json.dumps(body).encode(),
+                                         headers={"X-Token": token} if token else {})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        data = {"temp": 41, "hi": 48, "lo": 35, "rain_pct": 60, "humidity": 80,
+                "wind": 8, "unit": "F", "wind_unit": "mph", "conditions": "Partly Cloudy"}
+        assert post("/api/weather", data, token="wrong")[0] == 401 and dl.WEATHER is None
+        assert post("/api/weather", data)[0] == 200
+        stored = dl.WEATHER
+        assert stored[0] == data and 0 < time.time() - stored[1] < 5
+        assert post("/api/weather", [1, 2])[0] == 400
+        assert post("/api/weather", {})[0] == 400
+        # Every field is validated; a bad body gets 400 and keeps the old report
+        bad_bodies = [{**data, "temp": "41"}, {**data, "temp": True}, {**data, "temp": float("nan")},
+                      {**data, "temp": float("inf")}, {**data, "hi": None}, {**data, "wind": "8"},
+                      {**data, "unit": "K"}, {**data, "wind_unit": "knots"},
+                      {k: v for k, v in data.items() if k != "humidity"},
+                      {**data, "conditions": 5}, {**data, "conditions": "x" * 61},
+                      {**data, "rain": "y" * 61},
+                      # conditions is required and must be non-empty; rain is optional
+                      {k: v for k, v in data.items() if k != "conditions"},
+                      {**data, "conditions": ""}, {**data, "conditions": "   "}]
+        for bad in bad_bodies:
+            assert post("/api/weather", bad)[0] == 400, bad
+            assert dl.WEATHER[0] == data                                # a bad body keeps the old one
+        # Strings are stripped to printable ASCII, and the optional rain line is kept
+        assert post("/api/weather", {**data, "conditions": "  Partly Cloudy  ",
+                                     "rain": "Rain likely 3-5 PM"})[0] == 200
+        assert dl.WEATHER[0]["conditions"] == "Partly Cloudy"
+        assert dl.WEATHER[0]["rain"] == "Rain likely 3-5 PM"
+        # rain may be missing entirely
+        assert post("/api/weather", {k: v for k, v in data.items() if k != "rain"})[0] == 200
+        assert "rain" not in dl.WEATHER[0]
+        assert post("/api/weather", data)[0] == 200
+        req = urllib.request.Request(base + "/api/weather", method="POST", data=b"{nope",
+                                     headers={"X-Token": TOKEN})
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                raise AssertionError("bad JSON accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        assert dl.WEATHER[0]["conditions"] == "Partly Cloudy"
+        import talk
+        line = talk.weather_line(dl.WEATHER, time.time())
+        assert line.startswith("Outside it is 41°F and partly cloudy")
+    finally:
+        server.shutdown()
+        dl.WEATHER = real_weather
+
+
 def test_second_listener_cannot_take_the_port():
     # The watchdog task relies on this: a second copy must fail to bind, not share
     # the port (which SO_REUSEADDR would allow on Windows).
@@ -457,6 +571,25 @@ def test_second_listener_cannot_take_the_port():
             raise AssertionError("second listener bound the same port")
     finally:
         first.server_close()
+
+
+def test_wire_dictation():
+    import talk
+    import typing_win
+
+    class Games:
+        def __init__(self, name):
+            self.name = name
+
+        def poll(self):
+            return self.name
+    t = talk.Talk("tok", {"model": "m"}, sender=lambda p: None)
+    dl.wire_dictation(t, games=lambda: Games("Elden Ring"), start_timer=False)
+    assert t.typer is typing_win.type_text and t.window is typing_win.foreground
+    assert t.elevated is typing_win.is_elevated and t.listen is None
+    assert t.game() == "Elden Ring"
+    dl.wire_dictation(t, games=lambda: None, start_timer=False)
+    assert t.game() is None
 
 
 if __name__ == "__main__":

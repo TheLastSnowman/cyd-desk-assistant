@@ -37,6 +37,13 @@ class UsageError(Exception):
     pass
 
 
+class SignInError(UsageError):
+    """Only signing in again fixes this: the sign-in is gone, expired or was refused."""
+
+
+SIGN_IN_MSG = "Sign in again: run claude, then /login"   # fits the display's 47 characters
+
+
 def _load(path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -46,7 +53,7 @@ def _load(path):
         raise UsageError(f"Can't read Claude Code's credentials: {type(e).__name__}")
     oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
     if not isinstance(oauth, dict) or not oauth.get("accessToken"):
-        raise UsageError("Claude Code's credentials have no sign-in token")
+        raise SignInError("Claude Code's credentials have no sign-in token")
     return data, oauth
 
 
@@ -91,12 +98,18 @@ def access_token(path=CRED_PATH, now=None, post=_post_json):
     if not _expired(oauth, now):
         return oauth["accessToken"]
     if not oauth.get("refreshToken"):
-        raise UsageError("Sign-in expired; run `claude` and /login")
+        raise SignInError("Sign-in expired; run `claude` and /login")
+    # Refresh tokens expire too (refreshTokenExpiresAt, in ms); asking with an expired
+    # one only gets a 400, so say so without asking.
+    rexp = oauth.get("refreshTokenExpiresAt")
+    if isinstance(rexp, (int, float)) and not isinstance(rexp, bool) and rexp / 1000 <= now:
+        raise SignInError("Sign-in expired; run `claude` and /login")
     try:
         reply = post(TOKEN_URL, {"grant_type": "refresh_token", "refresh_token": oauth["refreshToken"],
                                  "client_id": CLIENT_ID})
     except urllib.error.HTTPError as e:
-        raise UsageError(f"Token refresh rejected (HTTP {e.code}); run `claude` and /login")
+        err = SignInError if e.code in (400, 401) else UsageError   # 400: invalid_grant
+        raise err(f"Token refresh rejected (HTTP {e.code}); run `claude` and /login")
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise UsageError(f"Token refresh failed: {type(e).__name__}")
     # Re-read: if the CLI refreshed while we were asking, its file is newer. Ours is
@@ -135,7 +148,8 @@ def fetch_usage(path=CRED_PATH, now=None, post=_post_json, get=None):
             with urllib.request.urlopen(req, timeout=15) as r:
                 body = json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise UsageError(f"Usage request rejected (HTTP {e.code})")
+        err = SignInError if e.code == 401 else UsageError   # 401: the token was revoked
+        raise err(f"Usage request rejected (HTTP {e.code})")
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise UsageError(f"Usage request failed: {type(e).__name__}")
     return parse_usage(body)

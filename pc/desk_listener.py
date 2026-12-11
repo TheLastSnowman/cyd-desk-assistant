@@ -12,7 +12,8 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
     GET  /api/buttons         -> {"buttons": [{"id", "label", "state", "confirm"}]}
     POST /api/press/<id>      -> {"ok": bool, "message": str}
     GET  /api/usage           -> {"ok", "source", "age", "stale",
-                                  "session": {"pct", "resets_in"} | null, "week": {...} | null}
+                                  "session": {"pct", "resets_in"} | null, "week": {...} | null,
+                                  "note"?: str}   note: e.g. the sign-in expired; shown under the dials
                                  Claude usage limits; see "Claude usage" below
     GET  /api/pet             -> {"ok", "name", "mood", "note", "battery", "fun", "rest", "age_days",
                                   "streak", "best_streak"}
@@ -36,6 +37,10 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  seconds (default 120, at most 3600; 0 stops), showing the note
                                  (default "Working on something"). For any script or tool that
                                  wants him to look busy while it runs; see "Busy" in the README
+    POST /api/weather   {...}                      -> {"ok"}  the display's weather report
+                                 (the object itself, no wrapper); talk.weather_line() turns
+                                 the latest one into a system-prompt sentence (stale after an
+                                 hour, then he says he doesn't know)
     GET  /api/voice           -> {"ok", "port", "connected", "last": {"text", "at", "audio_s", "stt_s"} | null}
     GET  /api/voice/photo     -> a JPEG from the XIAO's camera, taken now (503 if none);
                                  ?view=face: what its face detector sees, for checking presence
@@ -186,6 +191,53 @@ def load_config(path=CONFIG_PATH):
 def _check_argv(argv, where):
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ConfigError(f"{where} must be a non-empty list of strings (program and arguments)")
+
+
+# ---- weather report validation (POST /api/weather) ---------------------------
+
+WEATHER_NUMBERS = ("temp", "hi", "lo", "rain_pct", "humidity", "wind")
+WEATHER_STRINGS = ("conditions", "rain")
+
+
+def weather_error(data):
+    """None when *data* is a valid weather report for POST /api/weather, else why not.
+    Numbers must be finite; unit is F or C, wind_unit mph or km/h; the strings are
+    stripped to printable ASCII, at most 60 characters. Conditions is required and
+    must not be empty (the sentence reads "and <conditions>"); rain may be missing."""
+    import math
+    if not isinstance(data, dict):
+        return "need a weather object"
+    for key in WEATHER_NUMBERS:
+        v = data.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return f"{key} must be a finite number"
+    if data.get("unit") not in ("F", "C"):
+        return "unit must be F or C"
+    if data.get("wind_unit") not in ("mph", "km/h"):
+        return "wind_unit must be mph or km/h"
+    for key in WEATHER_STRINGS:
+        s = data.get(key)
+        if s is None:
+            if key == "conditions":
+                return "conditions is required"
+            continue
+        if not isinstance(s, str):
+            return f"{key} must be a string"
+        s = "".join(c for c in s if 32 <= ord(c) < 127).strip()
+        if len(s) > 60:
+            return f"{key} must be at most 60 characters"
+        if key == "conditions" and not s:
+            return "conditions must not be empty"
+    return None
+
+
+def clean_weather(data):
+    """The report with its strings stripped to printable ASCII, for storing."""
+    out = dict(data)
+    for key in WEATHER_STRINGS:
+        if isinstance(out.get(key), str):
+            out[key] = "".join(c for c in out[key] if 32 <= ord(c) < 127).strip()
+    return out
 
 
 # ---- status checks ----------------------------------------------------------
@@ -475,6 +527,28 @@ def make_handler(desk, token, pet=None):
                 return self._send(404, {"ok": False, "message": "no such frame"})
             self._send_jpeg(data)
 
+        def _weather(self):
+            """POST /api/weather, body the weather object itself (no wrapper).
+            Every field is validated; anything wrong is a 400 and the last good report
+            stays in place. Reports arriving are logged, rejections with the reason."""
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except ValueError:
+                log.warning("weather: rejected: body must be JSON")
+                return self._send(400, {"ok": False, "message": "body must be JSON"})
+            data = body
+            err = weather_error(data)
+            if err:
+                log.warning("weather: rejected: %s", err)
+                return self._send(400, {"ok": False, "message": err})
+            cleaned = clean_weather(data)
+            log.info("weather: %s%s, %s (%s)", cleaned["temp"], cleaned["unit"],
+                     cleaned["conditions"],
+                     "rain: " + cleaned["rain"] if cleaned.get("rain") else "no rain line")
+            global WEATHER
+            WEATHER = (cleaned, time.time())
+            return self._send(200, {"ok": True})
+
         def _authorized(self):
             given = self.headers.get("X-Token", "")
             if hmac.compare_digest(given.encode(), token.encode()):
@@ -557,6 +631,10 @@ def make_handler(desk, token, pet=None):
                     self._send(200, body)
                 return
             path, _, query = self.path.partition("?")
+            if path == "/api/weather":
+                if self._authorized():
+                    return self._weather()
+                return
             if path == "/api/busy":
                 if self._authorized():
                     ok, info = BUSY.set(query)
@@ -608,6 +686,7 @@ RADAR = None      # radar.Radar unless "radar": false in the config
 VOICE = None      # voice.VoiceHub unless "voice": false (or its port is taken)
 TALK = None       # talk.Talk: answers voice prompts and shows them on the display
 PRESENCE = None   # presence.Presence: are you at the desk? (the XIAO's camera)
+WEATHER = None    # (data, received_at) from POST /api/weather; talk.weather_line() reads it
 
 USAGE_STALE_SECONDS = 1800
 STATUSLINE_PAYLOAD = Path.home() / ".claude" / "statusline-payload.json"
@@ -727,6 +806,9 @@ class AccountPoller:
         self.lock = threading.Lock()
         self.result = None   # (fetched_at, parsed usage)
         self.error = None
+        self.signin = False  # the last error needs a fresh sign-in (claude, then /login)
+        self.signin_errors = (claude_oauth.SignInError,)
+        self.signin_msg = claude_oauth.SIGN_IN_MSG
 
     def poll_once(self, now=None):
         now = time.time() if now is None else now
@@ -737,11 +819,17 @@ class AccountPoller:
                 if str(e) != self.error:
                     log.warning("account usage: %s", e)
                 self.error = str(e)
+                self.signin = isinstance(e, self.signin_errors)
             return
         with self.lock:
             if self.error:
                 log.info("account usage working again")
-            self.result, self.error = (now, usage), None
+            self.result, self.error, self.signin = (now, usage), None, False
+
+    def note(self):
+        """What the Usage tab should say under the dials, or None."""
+        with self.lock:
+            return self.signin_msg if self.signin else None
 
     def run(self):
         while True:
@@ -785,10 +873,34 @@ def gather_readings(payload_path=None, dirs=None, account=None):
 ACCOUNT = None   # the AccountPoller started by main(); None in tests and --check
 
 
+def wire_dictation(t, typing=None, games=lambda: GAMES, start_timer=True):
+    """Give Volt's dictate tool its hands: typing into the focused window (typing_win),
+    the checks that refuse it (a game running, an admin window), and a once-a-second
+    timer that ends a listen mode nobody used. main() adds t.listen (the XIAO's listen
+    frame) once the voice link is up."""
+    if typing is None:
+        import typing_win as typing
+    t.typer = typing.type_text
+    t.window = typing.foreground
+    t.elevated = typing.is_elevated
+    t.game = lambda: games().poll() if games() else None
+    if start_timer:
+        def tick():
+            while True:
+                time.sleep(1)
+                try:
+                    t.dictate_timed_out()
+                except Exception:
+                    log.exception("dictation timer failed")
+        threading.Thread(target=tick, name="dictation-timer", daemon=True).start()
+
+
 def read_usage(now=None, payload_path=None, dirs=None, account=None):
     """What /api/usage returns. Reset times go out as seconds from now."""
     now = time.time() if now is None else now
-    found = gather_readings(payload_path, dirs, account if account is not None else ACCOUNT)
+    account = account if account is not None else ACCOUNT
+    found = gather_readings(payload_path, dirs, account)
+    note = account.note() if account is not None else None
 
     def dial(readings):
         if not readings:
@@ -805,8 +917,11 @@ def read_usage(now=None, payload_path=None, dirs=None, account=None):
 
     session, week = dial(found["session"]), dial(found["week"])
     if session is None and week is None:
-        return {"ok": False, "message": "No Claude usage found yet"}
-    return {"ok": True, "session": session, "week": week}
+        return {"ok": False, "message": note or "No Claude usage found yet"}
+    out = {"ok": True, "session": session, "week": week}
+    if note:
+        out["note"] = note   # e.g. the sign-in expired: the dials are going stale
+    return out
 
 
 # ---- discovery --------------------------------------------------------------
@@ -936,6 +1051,10 @@ def main(argv):
         TALK = talk.Talk(cfg["token"], cfg["voice"], look=VOICE.snapshot)
         TALK.camera = lambda: VOICE.connected is not None
         TALK.langchat_busy = lambda: LANGCHAT is not None and LANGCHAT.poll() is not None
+        TALK.weather = lambda: WEATHER
+        wire_dictation(TALK)
+        TALK.listen = VOICE.listen            # listen mode: the XIAO records the message
+        VOICE.on_dictation = TALK.dictated
         VOICE.on_listen, VOICE.on_idle = TALK.listening, TALK.nothing
         VOICE.on_prompt, VOICE.on_error = TALK.prompt, TALK.failed
         if cfg["presence"] is not False:

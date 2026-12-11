@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VOLT_FW_VERSION "0.2.0"
+#define VOLT_FW_VERSION "0.3.0"
 
 // Wi-Fi (main.c). Blocks until connected; returns at once if already.
 void wifi_wait_connected(void);
@@ -19,6 +19,10 @@ bool link_send_json(char type, const char *json);
 
 // The microphone, "Hey Volt" and end-of-speech detection (audio.c).
 void audio_start(void);
+// Listen mode (an 'L' frame from the PC): record the next thing said without waiting for
+// "Hey Volt", up to limit_ms, ending after quiet_ms of silence. Ignored while a prompt is
+// already streaming.
+void audio_listen(int limit_ms, int quiet_ms);
 
 // The camera (camera.c): a photo for the PC when it asks (a 'P' frame), sent as an 'I' frame.
 void camera_start(void);

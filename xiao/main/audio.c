@@ -40,6 +40,15 @@ static const char *TAG = "audio";
                                // listening for the question instead of ending
 #define LIMIT_MS      15000    // longest prompt
 #define NOTHING_MS    5000     // woke, but nobody spoke this long: give up
+// Listen mode (the PC's 'L' frame, for dictation): no wake phrase, longer, and a longer
+// pause before it counts as finished, since people pause mid-message to think.
+#define LISTEN_LIMIT_MAX_MS 120000
+#define LISTEN_NOTHING_MS   8000   // nobody started talking this long: give up
+
+// Set by the link task (audio_listen), taken by the detect task. 32-bit stores are
+// atomic on the ESP32-S3; quiet is written before limit, and limit > 0 is the request.
+static volatile int s_listen_quiet = 0, s_listen_limit = 0;
+static volatile bool s_streaming = false;   // a prompt is being sent to the PC
 
 static i2s_chan_handle_t s_rx;
 static const esp_afe_sr_iface_t *s_afe;
@@ -145,6 +154,18 @@ static void ring_send(void) {   // oldest first, in 1 KB frames
     }
 }
 
+void audio_listen(int limit_ms, int quiet_ms) {
+    if (s_streaming) {
+        ESP_LOGI(TAG, "listen request ignored: already streaming");
+        return;
+    }
+    if (limit_ms <= 0 || limit_ms > LISTEN_LIMIT_MAX_MS) limit_ms = LISTEN_LIMIT_MAX_MS;
+    if (quiet_ms < 500) quiet_ms = 500;
+    if (quiet_ms > 10000) quiet_ms = 10000;
+    s_listen_quiet = quiet_ms;
+    s_listen_limit = limit_ms;
+}
+
 static void detect_task(void *arg) {
     int mn_chunk = s_mn->get_samp_chunksize(s_mn_data);
     int16_t *mn_buf = heap_caps_malloc(mn_chunk * sizeof(int16_t), MALLOC_CAP_INTERNAL);
@@ -152,14 +173,33 @@ static void detect_task(void *arg) {
     s_ring_len = RATE * PREROLL_MS / 1000;
     s_ring = heap_caps_calloc(s_ring_len, sizeof(int16_t), MALLOC_CAP_SPIRAM);
 
-    bool listening = false, waited = false;
-    int64_t started = 0, wait_from = 0;
-    int speech_ms = 0;
+    bool listening = false, waited = false, listen_mode = false;
+    int64_t started = 0, wait_from = 0, last_speech = 0;
+    int speech_ms = 0, limit_ms = LIMIT_MS, quiet_ms = 0;
     while (true) {
         afe_fetch_result_t *r = s_afe->fetch(s_afe_data);
         if (!r || r->ret_value == ESP_FAIL) continue;
         int n = r->data_size / sizeof(int16_t);
         int chunk_ms = n * 1000 / RATE;
+
+        if (!listening && s_listen_limit > 0) {
+            // Listen mode: start streaming now, without the wake phrase.
+            quiet_ms = s_listen_quiet;
+            limit_ms = s_listen_limit;
+            s_listen_limit = 0;
+            s_mn->clean(s_mn_data);
+            mn_fill = 0;
+            if (!link_send_json('S', "{\"wake\":\"\",\"rate\":16000,\"listen\":true}")) {
+                ESP_LOGW(TAG, "not connected to the PC; listen request dropped");
+                continue;
+            }
+            ESP_LOGI(TAG, "listen mode: up to %d ms, ends after %d ms quiet", limit_ms, quiet_ms);
+            listening = s_streaming = listen_mode = true;
+            started = last_speech = esp_timer_get_time();
+            speech_ms = 0;
+            waited = true;          // no "Hey Volt" pause to wait through
+            wait_from = started;
+        }
 
         if (!listening) {
             ring_add(r->data, n);
@@ -183,11 +223,15 @@ static void detect_task(void *arg) {
                 started = esp_timer_get_time();
                 speech_ms = 0;
                 waited = false;
+                listen_mode = false;
+                limit_ms = LIMIT_MS;
+                s_listen_limit = 0;   // a stale listen request doesn't outlive a new prompt
                 if (!link_send_json('S', "{\"wake\":\"" WAKE_PHRASE "\",\"rate\":16000}")) {
                     ESP_LOGW(TAG, "not connected to the PC; prompt dropped");
                     listening = false;
                     continue;
                 }
+                s_streaming = true;
                 ring_send();
             }
             continue;
@@ -198,6 +242,7 @@ static void detect_task(void *arg) {
         bool speech = r->vad_state == VAD_SPEECH;
         if (speech) speech_ms += chunk_ms;
         int64_t t = esp_timer_get_time();
+        if (speech) last_speech = t;
         int elapsed = (t - started) / 1000;        // since "Hey Volt"
         int quiet = (t - wait_from) / 1000;        // since the pause after it, once waited
         if (!waited && !speech && speech_ms < WAKE_ONLY_MS) {
@@ -210,7 +255,13 @@ static void detect_task(void *arg) {
             continue;
         }
         const char *end = NULL;
-        if (speech_ms >= MIN_SPEECH_MS && !speech) end = "silence";
+        if (listen_mode) {
+            // VADNet already calls 800 ms of quiet "noise"; dictation waits quiet_ms.
+            int since_speech = (t - last_speech) / 1000;
+            if (speech_ms >= MIN_SPEECH_MS && !speech && since_speech >= quiet_ms) end = "silence";
+            else if (elapsed >= limit_ms) end = "limit";
+            else if (speech_ms < MIN_SPEECH_MS && elapsed >= LISTEN_NOTHING_MS) end = "nothing";
+        } else if (speech_ms >= MIN_SPEECH_MS && !speech) end = "silence";
         else if (elapsed >= LIMIT_MS) end = "limit";
         else if (speech_ms < MIN_SPEECH_MS && (waited ? quiet : elapsed) >= NOTHING_MS) end = "nothing";
         if (end) {
@@ -218,7 +269,7 @@ static void detect_task(void *arg) {
             snprintf(msg, sizeof msg, "{\"reason\":\"%s\"}", end);
             link_send_json('E', msg);
             ESP_LOGI(TAG, "prompt ended (%s) after %d ms, %d ms of speech", end, elapsed, speech_ms);
-            listening = false;
+            listening = s_streaming = listen_mode = false;
             memset(s_ring, 0, s_ring_len * sizeof(int16_t));
         }
     }
