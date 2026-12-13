@@ -53,6 +53,11 @@ GAME_FUN_PER_HOUR = 30        # fun gained per hour of gaming together (on top o
 GAME_XP_SECONDS = 20 * 60     # an XP per this much gaming
 GAME_MAX_GAP = 120            # longest gap between looks counted as gaming time
 
+PLAY_FUN_MIN = 10              # fun for playing at all, whatever the score
+PLAY_FUN_PER_POINT = 4         # fun per spark caught or glitch zapped
+FUN_CAP = 40                   # cap for catch-the-sparks, no minigame and unknown names
+ZAP_FUN_CAP = 80               # a longer Zap run earns more: same rate, higher cap
+
 
 def is_night(hour, night=(22, 7)):
     start, end = night
@@ -245,13 +250,16 @@ def game_time(state, seconds, day):
     return award_xp(s, xp, day)
 
 
-def play_gain(score):
-    """Fun from a mini-game (catch-the-sparks or zap-the-glitches): 10 for playing,
-    4 per spark caught or glitch zapped, at most 40. No score (the old one-tap Play)
+def play_gain(score, minigame=None):
+    """Fun from a mini-game: 10 for playing, 4 per spark caught or glitch zapped.
+    Zap-the-glitches pays up to ZAP_FUN_CAP (80) so a longer run earns more;
+    everything else (catch-the-sparks, no minigame — older firmware — and unknown
+    names) keeps the FUN_CAP (40) cap. No score (the old one-tap Play) still
     counts as a middling game."""
     if score is None:
         return 30
-    return int(max(10, min(40, 10 + 4 * score)))
+    cap = ZAP_FUN_CAP if minigame == "zap" else FUN_CAP
+    return int(max(PLAY_FUN_MIN, min(cap, PLAY_FUN_MIN + PLAY_FUN_PER_POINT * score)))
 
 
 def act(state, action, now, score=None, day="", minigame=None):
@@ -270,7 +278,7 @@ def act(state, action, now, score=None, day="", minigame=None):
     elif action == "play":
         if s["battery"] < PLAY_MIN_BATTERY:
             return s, "Too low on power to play: Charge first"
-        gain = play_gain(score)
+        gain = play_gain(score, minigame)
         s["fun"] = clamp(s["fun"] + gain)
         s["battery"] = clamp(s["battery"] - PLAY_BATTERY)
         if score is None:

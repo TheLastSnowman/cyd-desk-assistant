@@ -281,6 +281,43 @@ def test_old_save_loads_with_streak_zero():
         assert out["battery"] == 55 and out["streak"] == 0 and out["best_streak"] == 0
 
 
+def test_play_gain_caps():
+    # zap: higher cap (80)
+    assert P.play_gain(0, "zap") == 10
+    assert P.play_gain(1, "zap") == 14
+    assert P.play_gain(8, "zap") == 42
+    assert P.play_gain(17, "zap") == 78
+    assert P.play_gain(100, "zap") == 80
+    # sparks: capped at 40
+    assert P.play_gain(0, "sparks") == 10
+    assert P.play_gain(1, "sparks") == 14
+    assert P.play_gain(8, "sparks") == 40
+    assert P.play_gain(17, "sparks") == 40
+    assert P.play_gain(100, "sparks") == 40
+    # no minigame (older firmware): capped at 40
+    assert P.play_gain(0) == 10
+    assert P.play_gain(1) == 14
+    assert P.play_gain(8) == 40
+    assert P.play_gain(17) == 40
+    assert P.play_gain(100) == 40
+    # unknown name: capped at 40
+    assert P.play_gain(0, "wobble") == 10
+    assert P.play_gain(1, "wobble") == 14
+    assert P.play_gain(8, "wobble") == 40
+    assert P.play_gain(17, "wobble") == 40
+    assert P.play_gain(100, "wobble") == 40
+    # score None unchanged
+    assert P.play_gain(None) == 30
+    assert P.play_gain(None, "zap") == 30
+
+
+def test_act_zap_fun_cap():
+    # Start with xp=340 so awarding 7 XP (from score=15) doesn't unlock anything or change stage
+    s, msg = P.act(full(fun=10.0, xp=340), "play", NOON, score=15, day="", minigame="zap")
+    assert s["fun"] == 80.0
+    assert msg == "Zapped 15 glitches! Fun +70"
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

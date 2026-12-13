@@ -8,7 +8,7 @@ A desk display on the ESP32-2432S028R "Cheap Yellow Display" (CYD), with four ta
 - **PC**: two sub-tabs, picked from a strip just above the main tabs.
   - **Monitor** (what the tab opens on): CPU, GPU and RAM dials, a bar graph of CPU over the last two minutes, uptime, and how full the C: drive is. Under the GPU dial is the graphics card's memory in use out of its total. It refreshes every 3 seconds while it's open. The listener samples the PC itself (`pc/sysstats.py`, standard library only: `GetSystemTimes`, `GlobalMemoryStatusEx`, and Windows' GPU performance counters, so any GPU vendor works). The GPU figure is worked out the way Task Manager does it: the busiest kind of engine (3D, compute, video...) on the card with the most memory in use, so an integrated or virtual display adapter doesn't hide the real card. If Windows has no GPU counters, the dial shows `--`.
   - **Controls**: touch buttons that run things on the PC. The PC decides what they are (`desk_config.json`), so you can add or change them without reflashing. The example config has Spotify on/off, Play/Pause and Lock PC; see [Buttons](#buttons) to make your own.
-- **Pet**: Volt, a little robot dragon with two needs (Battery and Fun) that drift with real time, faster by day than at night. **Charge**, **Play** and **Pet** (or tapping Volt) look after it. **Play** opens a picker between two games. **Sparks**: a 15-second game where sparks fall, you slide your finger to move Volt under them, and each one caught adds fun. **Zap the Glitches**: tap the glitches before they reach Volt — three lives, and they speed up as your score climbs. Both games give the same fun and XP, and Zap's best score is kept on the board. It never dies; neglected, it just looks hungry, bored or sleepy until you care for it. See [Volt](#volt).
+- **Pet**: Volt, a little robot dragon with two needs (Battery and Fun) that drift with real time, faster by day than at night. **Charge**, **Play** and **Pet** (or tapping Volt) look after it. **Play** opens a picker between two games. **Sparks**: a 15-second game where sparks fall, you slide your finger to move Volt under them, and each one caught adds fun. **Zap the Glitches**: tap the glitches before they reach Volt — three lives, and they speed up as your score climbs. Both games give the same XP, and Zap's best score is kept on the board. Fun is at the same rate in both games (10 for playing, 4 per spark caught or glitch zapped), but Zap pays up to 80 rather than 40, so a longer Zap run earns more fun than a short one. It never dies; neglected, it just looks hungry, bored or sleepy until you care for it. See [Volt](#volt).
 
 ```
 firmware/   PlatformIO project for the CYD (C++, TFT_eSPI + XPT2046_Touchscreen)
@@ -45,6 +45,8 @@ xiao/       ESP-IDF project for an optional XIAO ESP32-S3 Sense: "Hey Volt" voic
 3. **Display test:** hold a finger on the screen while it boots. You get color bars and buttons to toggle inversion and swap red with blue, and the choice is saved on the board. The test also prints raw touch values. If taps land in the wrong place, adjust `TOUCH_*` in `include/config.h`. If the picture is upside down, set `SCREEN_ROTATION` to `3`.
 
 `include/config.h` also has the night-dimming hours, the brightness levels and the refresh intervals. While the screen is dimmed, the first tap only wakes it, so you can't press a button without seeing it.
+
+**If the display freezes:** it restarts itself within 30 s. A task watchdog (`WDT_SEC` in `include/config.h`, 30 by default) panics the chip if the main loop stops coming round, and the display comes back on its own. It also sends a restart report to the PC, so the listener log says why it restarted (`display restarted: ...` — the reason, what it was doing, how long it had been up).
 
 ## Case
 
@@ -233,7 +235,7 @@ Volt's needs live on the PC in `pc/pet_state.json` (gitignored), kept by `pc/pet
 | Need | Awake, per hour | Night, per hour | Raised by |
 | --- | --- | --- | --- |
 | Battery | −6 | −2 | Charge fills it to 100%; Play costs 10, and needs at least 15 |
-| Fun | −8 | 0 | Play +10, plus 4 per spark caught or glitch zapped (40 at most); Pet +8 |
+| Fun | −8 | 0 | Play +10, plus 4 per spark caught or glitch zapped (40 at most, but Zap-the-Glitches pays up to 80, so a longer run earns more); Pet +8 |
 
 Its mood, in priority order (the first that applies wins):
 

@@ -12,6 +12,7 @@
 // Hold a finger on the screen while it boots to open the display test.
 
 #include <Arduino.h>
+#include <esp_task_wdt.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -27,6 +28,8 @@
 
 #include "config.h"
 #include "volt_sprite.h"
+
+static void crumb(const char *stage);   // forward: called from many places below
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -398,6 +401,93 @@ static bool discoverPc() {
 
 static String pcUrl(const char *path) {
   return String("http://") + pcHost + ":" + pcPort + path;
+}
+
+// ---- restart report: breadcrumbs and boot reason ---------------------------
+// The Crumbs struct lives in RTC memory: it survives a watchdog or panic restart
+// (the chip only powers the RTC domain down on power-on), so the display can
+// tell the PC what it was doing just before it restarted. After power-on the
+// contents are garbage, so they are only trusted when CRUMB_MAGIC matches.
+#define CRUMB_MAGIC 0xC0FFEE42UL
+
+struct Crumbs {
+  uint32_t magic;
+  char stage[24];
+  uint32_t up_s;
+  uint32_t heap_min;
+};
+RTC_NOINIT_ATTR Crumbs crumbs;
+
+static void crumb(const char *stage) {
+  strlcpy(crumbs.stage, stage, sizeof crumbs.stage);   // truncated, always NUL-terminated
+}
+
+static const char *resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_EXT:    return "external";
+    case ESP_RST_SW:     return "software";
+    case ESP_RST_PANIC:  return "panic";
+    case ESP_RST_INT_WDT: return "interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "task watchdog";
+    case ESP_RST_WDT:    return "other watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_POWERON: return "power on";
+    default:             return "unknown";
+  }
+}
+
+// Filled in at boot from the crumbs and reset reason; sent to the PC once it is known.
+static const char *bootReason = "";
+static char bootStage[24] = "";
+static uint32_t bootUpS = 0, bootHeapMin = 0;
+static bool reportPending = false; // a report is waiting to be sent (true after every boot)
+static bool haveCrumbs = false;    // valid crumbs from the last run (stage/up_s/heap_min go in the JSON)
+static int bootTries = 0;
+static uint32_t nextBootTry = 0;
+static bool bootDone = false;
+
+static void bootReportRead() {
+  bootReason = resetReasonName();
+  reportPending = true;
+  if (crumbs.magic == CRUMB_MAGIC && strcmp(bootReason, "power on") != 0) {
+    strlcpy(bootStage, crumbs.stage, sizeof bootStage);
+    bootUpS = crumbs.up_s;
+    bootHeapMin = crumbs.heap_min;
+    haveCrumbs = true;
+  }
+  // Reset the crumbs for this run (magic last, so a reset mid-write can't look valid).
+  crumbs.stage[0] = 0;
+  crumbs.up_s = crumbs.heap_min = 0;
+  crumbs.magic = CRUMB_MAGIC;
+  Serial.printf("boot: reason=%s stage=%s\n", bootReason, bootStage);
+}
+
+// POST the boot report to the PC (desk_listener.py /api/boot) once it is known.
+// One attempt per loop pass, at most 5, at least 10 s apart; then give up quietly.
+// Blocks for at most one request's timeout (2 s connect, 3 s read).
+static void bootReportSend() {
+  if (bootDone || !reportPending || pcHost.isEmpty() || WiFi.status() != WL_CONNECTED) return;
+  if (bootTries >= 5 || (int32_t)(millis() - nextBootTry) < 0) return;
+  bootTries++;
+  nextBootTry = millis() + 10000;
+  JsonDocument doc;
+  doc["reason"] = bootReason;
+  if (bootStage[0]) doc["stage"] = bootStage;
+  if (haveCrumbs) { doc["up_s"] = bootUpS; doc["heap_min"] = bootHeapMin; }
+  doc["fw"] = FW_VERSION;
+  String body;
+  serializeJson(doc, body);
+  HTTPClient http;
+  http.setConnectTimeout(2000);
+  http.setTimeout(3000);
+  http.begin(pcUrl("/api/boot"));
+  http.addHeader("X-Token", PC_TOKEN);
+  http.addHeader("Content-Type", "application/json");
+  int status = http.POST(body);
+  http.end();
+  if (status == 200) { bootDone = true; reportPending = false; }
+  else if (status < 0) needDiscover = true;  // no answer at all: the PC may have moved
 }
 
 // Defined after fetchStats() (it needs wmoText/rainText); fetchButtons() calls it when the
@@ -897,6 +987,7 @@ static int petRequest(const char *action, int timeoutMs) {
 }
 
 static int petAction(const char *action) {
+  crumb("pet");
   int status = petRequest(action, 4000);
   if (status != 200) snprintf(pet.msg, sizeof pet.msg, "PC not reachable (%d)", status);
   pet.msgUntil = millis() + 4000;
@@ -1215,6 +1306,7 @@ static int radarFetchFrame(int i) {
         int got = 0;
         uint32_t until = millis() + 10000;
         while (got < len && (int32_t)(millis() - until) < 0) {
+          esp_task_wdt_reset();   // a frame read can take up to 10 s; feed so it can't fire mid-download
           int a = st->available();
           if (a > 0) got += st->readBytes(buf + got, min(a, len - got));
           else if (!http.connected()) break;
@@ -1403,10 +1495,12 @@ static void drawPc() {
 static void refreshPc() {
   if (pcSub == PC_MONITOR) {
     bool was = stats.ok;
+    crumb("stats");
     fetchStats();
     nextStats = millis() + STATS_EVERY_SEC * 1000UL;
     drawMonitor(!was);   // a full clear only when coming back from a message
   } else {
+    crumb("buttons");
     fetchButtons();
     nextButtons = millis() + BUTTONS_EVERY_SEC * 1000UL;
     drawControls();
@@ -2644,6 +2738,7 @@ static int runSparkGame() {
   VoltExtras e = petExtras();   // his look, but no weather in the game
   e.rain = e.snow = e.fog = e.beanie = e.cocoa = e.shades = e.shiver = false;
   while (millis() - start < GAME_MS) {
+    esp_task_wdt_reset();   // the game runs 15 s; feed so the watchdog doesn't fire
     uint32_t now = millis();
     int tx, ty;
     if (readTouch(tx, ty) && ty < TAB_Y) {
@@ -2801,6 +2896,7 @@ static int runZapGame() {
   const uint16_t amber = rgb(242, 165, 65), nearWhite = rgb(255, 250, 220);
 
   while (lives > 0 && millis() - start < ZAP_CAP_MS) {
+    esp_task_wdt_reset();   // Zap can run the full 180 s cap; feed so the watchdog doesn't fire
     uint32_t now = millis();
     float speed = min(3.6f, 1.2f + score * 0.06f);
     uint32_t every = max(420, 1500 - score * 28);
@@ -2941,6 +3037,7 @@ static void playWithVolt(int game) {   // 0 = Sparks, 1 = Zap
   const int stageBefore = pet.stage;
   petPick = false;
   petSpriteStop();                      // free its memory for the game's bigger sprite
+  crumb(game == 1 ? "zap" : "game");
   int score = game == 1 ? runZapGame() : runSparkGame();
   petSpriteStart();
   drawPet();
@@ -3497,6 +3594,7 @@ static void handleTap(int x, int y) {
       if (screen == SCR_PET) {
         petSpriteStart();
         drawScreen();
+        crumb("pet");
         petRequest(nullptr, 3000);
         nextPet = millis() + PET_TAB_EVERY_SEC * 1000UL;
       }
@@ -3618,6 +3716,7 @@ static void handleTap(int x, int y) {
     strlcpy(btns[i].state, "busy", sizeof btns[i].state);
     strlcpy(pcMsg, "Sending...", sizeof pcMsg);
     drawControls();
+    crumb("press");
     pressButton(i);
     nextButtons = millis() + 1000;  // pick up the new state quickly
     drawControls();
@@ -3627,6 +3726,7 @@ static void handleTap(int x, int y) {
 
 void setup() {
   Serial.begin(115200);
+  bootReportRead();
   prefs.begin("desk", false);
   invertPanel = prefs.getBool("invert", DEFAULT_INVERT);
   swapRB = prefs.getBool("swaprb", DEFAULT_SWAP_RB);
@@ -3670,9 +3770,28 @@ void setup() {
   tft.fillScreen(C.bg);
   lastTouchMs = millis();
   drawScreen();
+
+  // Task watchdog: panic-restart if loop() stops coming round for WDT_SEC seconds.
+  // Arduino-esp32 already started the TWDT for the idle tasks; on IDF 4.4 calling
+  // esp_task_wdt_init again updates the timeout and panic setting.
+  esp_err_t wdtErr = esp_task_wdt_init(WDT_SEC, true);
+  Serial.printf("task wdt init: %s (%d)\n", wdtErr == ESP_OK ? "ok" : "FAILED", wdtErr);
+  wdtErr = esp_task_wdt_add(NULL);   // subscribe the loop task
+  Serial.printf("task wdt add: %s (%d)\n", wdtErr == ESP_OK ? "ok" : "FAILED", wdtErr);
 }
 
 void loop() {
+  esp_task_wdt_reset();   // feed the watchdog every pass
+  bootReportSend();
+
+#ifdef WDT_TEST_HANG_SEC
+  if (millis() > (uint32_t)WDT_TEST_HANG_SEC * 1000UL) {
+    Serial.println("WDT_TEST_HANG_SEC: hanging now (no feed, no delay)");
+    crumb("test hang");
+    while (true) { }
+  }
+#endif
+
   uint32_t now = millis();
   static bool wasDown = false;
   static wl_status_t lastWifi = WL_IDLE_STATUS;
@@ -3706,6 +3825,7 @@ void loop() {
 
   talk::poll();
   if (talk::active) {   // the conversation has the screen; the rest waits
+    crumb("talk");
     talk::step();
     delay(15);
     return;
@@ -3715,6 +3835,9 @@ void loop() {
   static uint32_t lastTick = 0;
   if (now - lastTick >= 1000) {
     lastTick = now;
+    crumbs.up_s = millis() / 1000;
+    uint32_t freeHeap = ESP.getMinFreeHeap();
+    if (crumbs.heap_min == 0 || freeHeap < crumbs.heap_min) crumbs.heap_min = freeHeap;
     struct tm t;
     if (timeValid() && getLocalTime(&t, 0) && t.tm_min != lastMinute) {
       lastMinute = t.tm_min;
@@ -3733,7 +3856,9 @@ void loop() {
   }
 
   if (ws == WL_CONNECTED && (int32_t)(now - nextWeather) >= 0) {
+    crumb("weather");
     bool ok = fetchWeather();
+    crumb("weather push");
     if (ok) pushWeather();  // a failed POST is ignored; the next refresh sends again
     nextWeather = now + (ok ? WEATHER_EVERY_MIN * 60000UL : WEATHER_RETRY_SEC * 1000UL);
     if (screen == SCR_CLOCK && clockSub == CLK_WEATHER && !face::active) drawWeather();
@@ -3748,16 +3873,19 @@ void loop() {
   if (face::active) {
 #if PET_IDLE
     if (ws == WL_CONNECTED && (int32_t)(now - nextPet) >= 0) {   // keep Volt's mood current
+      crumb("pet");
       petRequest(nullptr, 1500);
       nextPet = millis() + PET_EVERY_SEC * 1000UL;
     }
 #endif
+    crumb("face");
     face::step();
     delay(15);  // ~40 fps; the rest of the loop is skipped while the face shows
     return;
   }
 
   if (needDiscover && ws == WL_CONNECTED && (int32_t)(now - nextDiscover) >= 0) {
+    crumb("discover");
     if (discoverPc()) {
       needDiscover = false;
       nextButtons = millis();  // try the (possibly new) address straight away
@@ -3765,9 +3893,10 @@ void loop() {
     nextDiscover = millis() + 10000;  // retry every 10 s while the PC can't be found
   }
 
-  if (screen == SCR_CLOCK && clockSub == CLK_RADAR) radarStep(ws == WL_CONNECTED);
+  if (screen == SCR_CLOCK && clockSub == CLK_RADAR) { crumb("radar"); radarStep(ws == WL_CONNECTED); }
 
   if (screen == SCR_USAGE && ws == WL_CONNECTED && (int32_t)(now - nextUsage) >= 0) {
+    crumb("usage");
     fetchUsage();
     nextUsage = millis() + USAGE_EVERY_SEC * 1000UL;
     drawUsage();
@@ -3775,6 +3904,7 @@ void loop() {
 
   if (screen == SCR_PET) {
     if (ws == WL_CONNECTED && (int32_t)(now - nextPet) >= 0) {
+      crumb("pet");
       petRequest(nullptr, 3000);
       nextPet = millis() + PET_TAB_EVERY_SEC * 1000UL;
       drawPetPanel();
@@ -3789,5 +3919,6 @@ void loop() {
       (int32_t)(now - (pcSub == PC_MONITOR ? nextStats : nextButtons)) >= 0)
     refreshPc();
 
+  crumb("idle");
   delay(20);
 }

@@ -41,6 +41,9 @@ API (every /api call needs the header  X-Token: <token from desk_config.json>):
                                  (the object itself, no wrapper); talk.weather_line() turns
                                  the latest one into a system-prompt sentence (stale after an
                                  hour, then he says he doesn't know)
+    POST /api/boot      {...}                      -> {"ok"}  the display's restart report
+                                 (why it restarted, what it was doing; logged, and the last
+                                 one kept in LAST_BOOT). No personal data.
     GET  /api/voice           -> {"ok", "port", "connected", "last": {"text", "at", "audio_s", "stt_s"} | null}
     GET  /api/voice/photo     -> a JPEG from the XIAO's camera, taken now (503 if none);
                                  ?view=face: what its face detector sees, for checking presence
@@ -238,6 +241,69 @@ def clean_weather(data):
         if isinstance(out.get(key), str):
             out[key] = "".join(c for c in out[key] if 32 <= ord(c) < 127).strip()
     return out
+
+
+# ---- boot report validation (POST /api/boot) --------------------------------
+
+BOOT_REASONS = ("power on", "software", "panic", "task watchdog", "interrupt watchdog",
+                "other watchdog", "brownout", "deep sleep", "external", "unknown")
+_BOOT_STAGE_RE = re.compile(r"[a-z0-9_ -]{1,23}")
+
+
+def boot_error(data):
+    """None when *data* is a valid boot report for POST /api/boot, else why not.
+    reason is required and one of BOOT_REASONS; up_s/heap_min are non-negative ints
+    (bools rejected); stage is 1-23 chars of [a-z0-9_ -], or "" when not known; fw at
+    most 16 chars. Unknown extra keys are ignored."""
+    if not isinstance(data, dict):
+        return "need a boot object"
+    reason = data.get("reason")
+    if not isinstance(reason, str) or reason not in BOOT_REASONS:
+        return "reason must be one of: " + ", ".join(BOOT_REASONS)
+    for key in ("up_s", "heap_min"):
+        if key in data:
+            v = data[key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                return f"{key} must be a non-negative integer"
+    if "stage" in data:
+        stage = data["stage"]
+        if not isinstance(stage, str) or (stage and not _BOOT_STAGE_RE.fullmatch(stage)):
+            return 'stage must be "" or 1-23 chars of [a-z0-9_ -]'
+    if "fw" in data:
+        fw = data["fw"]
+        if not isinstance(fw, str) or len(fw) > 16:
+            return "fw must be a string of at most 16 characters"
+    return None
+
+
+def _fmt_uptime(s):
+    """Seconds as a short uptime string: 42 -> '42s', 500 -> '8m', 18734 -> '5h12m'."""
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def boot_line(data):
+    """The log line for a valid boot report (already validated by boot_error)."""
+    reason = data["reason"]
+    stage = data.get("stage") or ""
+    if reason in ("power on", "external", "software") and not stage:
+        line = f"display started ({reason})"
+        if data.get("fw"):
+            line += f" [fw {data['fw']}]"
+        return line
+    head = f"display restarted: {reason}"
+    if stage:
+        head += f" during {stage}"
+    if data.get("up_s") is not None:
+        head += f" after {_fmt_uptime(data['up_s'])} up"
+    if data.get("heap_min") is not None:
+        head += f", lowest free heap {data['heap_min'] // 1024} KB"
+    if data.get("fw"):
+        head += f" [fw {data['fw']}]"
+    return head
 
 
 # ---- status checks ----------------------------------------------------------
@@ -549,6 +615,31 @@ def make_handler(desk, token, pet=None):
             WEATHER = (cleaned, time.time())
             return self._send(200, {"ok": True})
 
+        def _boot(self):
+            """POST /api/boot, body the boot report itself. Validated; anything wrong is a
+            400 and LAST_BOOT stays in place. Reports are logged (WARNING for crashes),
+            rejections with the reason."""
+            raw_len = self.headers.get("Content-Length") or "0"
+            if not raw_len.isascii() or not raw_len.isdigit() or int(raw_len) > 1024:
+                log.warning("boot: rejected: bad Content-Length")
+                return self._send(400, {"ok": False, "message": "bad Content-Length"})
+            len_body = int(raw_len)
+            try:
+                data = json.loads(self.rfile.read(len_body) or b"{}")
+            except ValueError:
+                log.warning("boot: rejected: body must be JSON")
+                return self._send(400, {"ok": False, "message": "body must be JSON"})
+            err = boot_error(data)
+            if err:
+                log.warning("boot: rejected: %s", err)
+                return self._send(400, {"ok": False, "message": err})
+            level = logging.WARNING if data["reason"] in ("panic", "task watchdog", "interrupt watchdog",
+                                                           "other watchdog", "brownout", "unknown") else logging.INFO
+            log.log(level, "%s", boot_line(data))
+            global LAST_BOOT
+            LAST_BOOT = (data, time.time())
+            return self._send(200, {"ok": True})
+
         def _authorized(self):
             given = self.headers.get("X-Token", "")
             if hmac.compare_digest(given.encode(), token.encode()):
@@ -635,6 +726,10 @@ def make_handler(desk, token, pet=None):
                 if self._authorized():
                     return self._weather()
                 return
+            if path == "/api/boot":
+                if self._authorized():
+                    return self._boot()
+                return
             if path == "/api/busy":
                 if self._authorized():
                     ok, info = BUSY.set(query)
@@ -687,6 +782,7 @@ VOICE = None      # voice.VoiceHub unless "voice": false (or its port is taken)
 TALK = None       # talk.Talk: answers voice prompts and shows them on the display
 PRESENCE = None   # presence.Presence: are you at the desk? (the XIAO's camera)
 WEATHER = None    # (data, received_at) from POST /api/weather; talk.weather_line() reads it
+LAST_BOOT = None  # (data, received_at) from POST /api/boot; the display's restart report
 
 USAGE_STALE_SECONDS = 1800
 STATUSLINE_PAYLOAD = Path.home() / ".claude" / "statusline-payload.json"

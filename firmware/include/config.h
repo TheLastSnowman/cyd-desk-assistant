@@ -32,6 +32,12 @@
 #define USAGE_EVERY_SEC 30      // only while the Usage tab is open
 #define CONFIRM_SECONDS 3       // window for the second tap on a "confirm" button
 
+// Task watchdog: if loop() stops coming round for this long the chip panics and
+// restarts (panic mode, so the restart report can name the cause).
+#define WDT_SEC 30
+
+#define FW_VERSION "1.4.0"   // reported to the PC in the boot report (max 16 chars)
+
 #define MAX_BUTTONS 6
 
 // "Rain likely 3-5 PM" line: hours whose chance of rain is at least this (percent)

@@ -573,6 +573,142 @@ def test_second_listener_cannot_take_the_port():
         first.server_close()
 
 
+def test_boot_error():
+    # Rejections: wrong types, out-of-range values, bad strings.
+    rejects = [1, 2]; "x"; None; {}
+    for bad in [1, 2]:
+        assert dl.boot_error(bad) is not None, bad
+    assert dl.boot_error("x") is not None
+    assert dl.boot_error(None) is not None
+    assert dl.boot_error({}) is not None  # missing reason
+    
+    rejects = [{"reason": "nonsense"}, {"reason": 5}, 
+               {"reason": "panic", "up_s": True}, {"reason": "panic", "up_s": -1},
+               {"reason": "panic", "up_s": "5"}, {"reason": "panic", "up_s": 1.5},
+               {"reason": "panic", "heap_min": True}, {"reason": "panic", "heap_min": -5},
+               {"reason": "panic", "stage": "Radar"}, {"reason": "panic", "stage": "x"*24},
+               {"reason": "panic", "stage": "bad!"}, {"reason": "panic", "stage": 5},
+               {"reason": "panic", "fw": "x"*17}, {"reason": "panic", "fw": 5},
+               {"reason": "panic", "fw": None}]
+    for bad in rejects:
+        assert dl.boot_error(bad) is not None, bad
+    
+    # Acceptances: valid reports.
+    accepts = [{"reason": "panic"}, 
+               {"reason": "task watchdog", "stage": "radar", "up_s": 18734, "heap_min": 41230, "fw": "1.4.0"},
+               {"reason": "panic", "stage": ""}, {"reason": "panic", "stage": "x"*23},
+               {"reason": "panic", "zzz": [1, 2]}, {"reason": "power on", "up_s": 0, "heap_min": 0}]
+    for good in accepts:
+        assert dl.boot_error(good) is None, good
+
+
+def test_boot_line():
+    # Exact formatting of the log line.
+    assert dl.boot_line({"reason": "power on"}) == "display started (power on)"
+    assert dl.boot_line({"reason": "external"}) == "display started (external)"
+    assert dl.boot_line({"reason": "software", "stage": ""}) == "display started (software)"
+    assert dl.boot_line({"reason": "software", "stage": "weather"}) == "display restarted: software during weather"
+    assert dl.boot_line({"reason": "task watchdog", "stage": "radar", "up_s": 18734, 
+                         "heap_min": 41230, "fw": "1.4.0"}) == \
+           "display restarted: task watchdog during radar after 5h12m up, lowest free heap 40 KB [fw 1.4.0]"
+    assert dl.boot_line({"reason": "panic"}) == "display restarted: panic"
+    assert dl.boot_line({"reason": "brownout", "up_s": 42}) == "display restarted: brownout after 42s up"
+    assert dl.boot_line({"reason": "panic", "heap_min": 1024}) == \
+           "display restarted: panic, lowest free heap 1 KB"
+    assert dl.boot_line({"reason": "panic", "up_s": 263100}) == "display restarted: panic after 73h05m up"
+    assert dl.boot_line({"reason": "panic", "up_s": 500}) == "display restarted: panic after 8m up"
+    assert dl.boot_line({"reason": "panic", "fw": "1.4.0"}) == "display restarted: panic [fw 1.4.0]"
+    assert dl.boot_line({"reason": "power on", "fw": "1.4.0"}) == "display started (power on) [fw 1.4.0]"
+
+
+def test_boot_endpoint():
+    # End-to-end: start a server, post boot reports, check responses and logging.
+    import logging
+    
+    f = Fake(state=False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    
+    real_boot = dl.LAST_BOOT
+    
+    class Cap(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.records = []
+        
+        def emit(self, record):
+            self.records.append((record.levelno, record.getMessage()))
+    
+    h = Cap()
+    h.setLevel(logging.DEBUG)
+    old_level = dl.log.level
+    dl.log.setLevel(logging.DEBUG)
+    dl.log.addHandler(h)
+    
+    try:
+        def post(path, body, raw=None, token=TOKEN):
+            req = urllib.request.Request(base + path, method="POST",
+                                         data=raw if raw is not None else json.dumps(body).encode(),
+                                         headers={"X-Token": token} if token else {})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        
+        # No token -> 401.
+        assert post("/api/boot", {"reason": "panic"}, token=None)[0] == 401
+        assert dl.LAST_BOOT is None
+        
+        # Bad JSON -> 400.
+        assert post("/api/boot", None, raw=b"{nope")[0] == 400
+        
+        # Bad Content-Length -> 400 (raw socket so the header is sent verbatim).
+        import socket as _socket
+        for bad_cl in ("-5", "abc"):
+            s = _socket.create_connection(server.server_address, timeout=5)
+            req_bytes = (f"POST /api/boot HTTP/1.1\r\nHost: x\r\nX-Token: {TOKEN}\r\n"
+                         f"Content-Length: {bad_cl}\r\n\r\n").encode()
+            s.sendall(req_bytes)
+            resp = s.recv(4096).decode(errors="replace")
+            s.close()
+            assert " 400 " in resp.split("\r\n")[0], f"bad Content-Length {bad_cl!r}: {resp!r}"
+        
+        # Oversized body -> 400.
+        big = json.dumps({"reason": "panic", "pad": "a"*1100}).encode()
+        assert post("/api/boot", None, raw=big)[0] == 400
+        
+        # Invalid reason -> 400.
+        assert post("/api/boot", {"reason": "nonsense"})[0] == 400
+        assert dl.LAST_BOOT is None
+        
+        # Valid report (WARNING level).
+        h.records.clear()
+        data = {"reason": "task watchdog", "stage": "radar", "up_s": 60, "heap_min": 40960}
+        code, body = post("/api/boot", data)
+        assert code == 200 and body["ok"] is True
+        assert dl.LAST_BOOT is not None
+        assert dl.LAST_BOOT[0] == data
+        assert 0 < time.time() - dl.LAST_BOOT[1] < 5
+        expected_line = dl.boot_line(data)
+        assert any(levelno == logging.WARNING and msg == expected_line for levelno, msg in h.records)
+        
+        # Valid report (INFO level).
+        h.records.clear()
+        data2 = {"reason": "power on"}
+        code, body = post("/api/boot", data2)
+        assert code == 200 and body["ok"] is True
+        expected_line2 = dl.boot_line(data2)
+        assert any(levelno == logging.INFO and msg == expected_line2 for levelno, msg in h.records)
+    
+    finally:
+        server.shutdown()
+        dl.log.removeHandler(h)
+        dl.log.setLevel(old_level)
+        dl.LAST_BOOT = real_boot
+
+
 def test_wire_dictation():
     import talk
     import typing_win
