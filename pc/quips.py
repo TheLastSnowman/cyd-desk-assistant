@@ -2,10 +2,17 @@
 
 All logic here is pure so it can be tested without a model."""
 
+import logging
+import threading
+import time
+
 import talk
 
 MAX_CHARS = 40
 RECENT_KEEP = 5
+QUIP_TTL_S = 1800  # a quip expires after 30 minutes
+
+log = logging.getLogger("quips")
 
 
 def part_of_day(hour):
@@ -193,3 +200,97 @@ def clean(text, ctx, limit=40, recent=()):
             return None
 
     return text
+
+
+class Quipper:
+    """Thread-safe background quip generator with caching and throttling.
+
+    Generates short notes in Volt's voice via a model callback, caches them per
+    situation key, and rate-limits generation. All shared state is guarded by a
+    single lock; the model is only ever called from a worker thread so note()
+    never blocks on it.
+    """
+
+    def __init__(self, ask, clock=time.time, min_interval=600, enabled=True, name="Volt"):
+        """ask(messages) calls the model and raises on failure. clock() returns seconds."""
+        self._ask = ask
+        self._clock = clock
+        self._min_interval = min_interval
+        self._enabled = enabled
+        self._name = name
+
+        self._lock = threading.Lock()
+        self._key = None          # current cache key or None
+        self._quip = None         # cached text or None
+        self._quip_at = 0.0       # clock time the quip was cached
+        self._recent = []         # accepted quip strings, newest last (max RECENT_KEEP)
+        self._last_call = 0.0     # clock time of the last ask attempt
+        self._thread = None       # worker thread or None
+
+    def note(self, ctx, *, gpu_ok):
+        """Return a cached quip for ctx, or None while one is being generated.
+
+        Never calls the model directly: it starts a background thread when a fresh
+        quip is needed and returns None until that thread has stored a result. A
+        change of situation key drops the old quip immediately so it can never be
+        shown under a different key.
+        """
+        if not self._enabled:
+            return None
+
+        key = situation_key(ctx)
+        if not key:
+            return None
+
+        with self._lock:
+            # A key change expires the old quip right away.
+            if self._key != key:
+                self._key = key
+                self._quip = None
+            elif self._quip is not None and self._clock() - self._quip_at < QUIP_TTL_S:
+                return self._quip  # cached hit
+            elif self._quip is not None:
+                self._quip = None  # expired
+
+            messages = build_messages(self._name, ctx, list(self._recent))
+
+            if not gpu_ok:
+                return None
+            if self._thread is not None and self._thread.is_alive():
+                return None  # one request at a time
+            now = self._clock()
+            if now - self._last_call < self._min_interval:
+                return None
+
+            self._last_call = now  # a failure or rejected quip still counts
+            self._thread = threading.Thread(
+                target=self._run, args=(messages, ctx, key), daemon=True)
+            self._thread.start()
+            return None
+
+    def _run(self, messages, ctx, key):
+        """Worker: call the model, clean the result, store it under the lock."""
+        try:
+            raw = self._ask(messages)
+        except Exception as exc:
+            log.warning("quip generation failed: %s", exc)
+            return
+
+        with self._lock:
+            quip = clean(raw, ctx, recent=tuple(self._recent))
+            if quip is None:
+                log.info("quip rejected for key %s", key)
+                return
+            if self._key != key:
+                return  # situation changed while the model was answering
+            self._key = key
+            self._quip = quip
+            self._quip_at = self._clock()
+            self._recent.append(quip)
+            del self._recent[:-RECENT_KEEP]
+
+    def wait_idle(self, timeout=5.0):
+        """Test hook: block until the current worker thread finishes."""
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
