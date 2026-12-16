@@ -3,6 +3,7 @@
 All logic here is pure so it can be tested without a model."""
 
 import logging
+import re
 import threading
 import time
 
@@ -93,6 +94,14 @@ def situation_key(ctx):
         parts.append(str(_band(fun)))
 
     parts.append("g1" if "last_game" in ctx else "g0")
+
+    note = ctx.get("fixed_note", "")
+    if isinstance(note, str) and note:
+        # Strip numbers, durations and punctuation so "You've sat 59m: stretch
+        # break?" and "You've sat 1h 0m: stretch break?" give the same key.
+        stripped = re.sub(r"\d+[hms]?", "", note)
+        stripped = re.sub(r"[^A-Za-z ]", "", stripped)
+        parts.append(re.sub(r"\s+", " ", stripped).strip().casefold())
 
     return "|".join(parts)
 

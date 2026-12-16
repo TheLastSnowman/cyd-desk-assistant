@@ -472,6 +472,23 @@ def test_quipper_disabled():
     assert q._thread is None
 
 
+def test_situation_key_fixed_note_stability():
+    """fixed_note with different durations gives the same situation_key."""
+    ctx1 = {"mood": "happy", "part_of_day": "afternoon",
+            "fixed_note": "You've sat 59m: stretch break?"}
+    ctx2 = {"mood": "happy", "part_of_day": "afternoon",
+            "fixed_note": "You've sat 1h 0m: stretch break?"}
+    assert Q.situation_key(ctx1) == Q.situation_key(ctx2)
+
+
+def test_situation_key_fixed_note_changes_key():
+    """A different fixed_note (stretch vs none) changes the situation_key."""
+    ctx_idle = {"mood": "happy", "part_of_day": "afternoon"}
+    ctx_stretch = {"mood": "happy", "part_of_day": "afternoon",
+                   "fixed_note": "You've sat 1h 5m: stretch break?"}
+    assert Q.situation_key(ctx_idle) != Q.situation_key(ctx_stretch)
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     failed = []

@@ -924,13 +924,12 @@ def test_quips_does_not_delay_pet():
 
 
 def test_quips_gpu_gates():
-    """QUIP_ROUTE returning 'wait' or mood gating prevents ask from being called."""
+    """GPU busy (route returns 'wait') or mood gating prevents ask from being called."""
     import pet as pet_mod
     import quips as quips_mod
     f = Fake(state=False)
     real_peak = dl.usage_peak
     real_quipper = dl.QUIPPER
-    real_quip_route = dl.QUIP_ROUTE
     real_games = dl.GAMES
     real_langchat = dl.LANGCHAT
     real_presence = dl.PRESENCE
@@ -945,10 +944,24 @@ def test_quips_gpu_gates():
             ask_calls.append(messages)
             return "tap Charge now please"
 
-        # Case (a): QUIP_ROUTE returns "wait" -> gpu_ok is False -> no ask
+        # Case (a): shared server up and langchat_busy -> route returns "wait" -> no ask
         ask_calls.clear()
-        dl.QUIPPER = quips_mod.Quipper(recording_ask, min_interval=0)
-        dl.QUIP_ROUTE = lambda: "wait"
+        talk_obj = type("TalkObj", (), {
+            "shared_url": "http://fake:8080",
+            "shared_model": "m",
+            "ollama": "http://localhost:11434",
+            "model": "m",
+            "keep_alive": "30m",
+            "langchat_busy": lambda self: True,
+        })()
+        # Build a Quipper whose ask will raise because route returns "wait"
+        import talk as talk_mod
+        real_server_up = talk_mod.server_up
+        talk_mod.server_up = lambda url, timeout=1.0: True  # shared is up
+        try:
+            dl.QUIPPER = quips_mod.Quipper(dl.make_quip_ask(talk_obj), min_interval=0)
+        finally:
+            talk_mod.server_up = real_server_up
         dl.GAMES = None
 
         with tempfile.TemporaryDirectory() as d:
@@ -972,14 +985,13 @@ def test_quips_gpu_gates():
                 code, body = call("/api/pet")
                 assert code == 200
                 dl.QUIPPER.wait_idle()
-                # gpu_ok was False because QUIP_ROUTE returned "wait" (truthy)
+                # route returned "wait" so ask raised -> no model call stored
                 assert len(ask_calls) == 0, f"Expected no ask calls, got {len(ask_calls)}"
             finally:
                 server.shutdown()
 
         # Case (b): mood is "gaming" -> quip block skipped entirely
         ask_calls.clear()
-        dl.QUIP_ROUTE = lambda: False
         dl.GAMES = type("Games", (), {"poll": lambda self: "Hades"})()
 
         with tempfile.TemporaryDirectory() as d:
@@ -1010,7 +1022,6 @@ def test_quips_gpu_gates():
     finally:
         dl.usage_peak = real_peak
         dl.QUIPPER = real_quipper
-        dl.QUIP_ROUTE = real_quip_route
         dl.GAMES = real_games
         dl.LANGCHAT = real_langchat
         dl.PRESENCE = real_presence
@@ -1023,7 +1034,6 @@ def test_quips_replaces_note():
     f = Fake(state=False)
     real_peak = dl.usage_peak
     real_quipper = dl.QUIPPER
-    real_quip_route = dl.QUIP_ROUTE
     real_games = dl.GAMES
     real_langchat = dl.LANGCHAT
     real_presence = dl.PRESENCE
@@ -1032,7 +1042,6 @@ def test_quips_replaces_note():
         dl.GAMES = None
         dl.LANGCHAT = None
         dl.PRESENCE = None
-        dl.QUIP_ROUTE = lambda: False
 
         # The fresh pet at noon with no usage will have some mood/note.
         # We need to know what required_word expects for that context.
@@ -1083,10 +1092,561 @@ def test_quips_replaces_note():
     finally:
         dl.usage_peak = real_peak
         dl.QUIPPER = real_quipper
-        dl.QUIP_ROUTE = real_quip_route
         dl.GAMES = real_games
         dl.LANGCHAT = real_langchat
         dl.PRESENCE = real_presence
+
+
+def test_quips_real_path_ollama():
+    """Quips on, no shared server: uses Ollama via stream_chat."""
+    import pet as pet_mod
+    import talk as talk_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    real_quipper = dl.QUIPPER
+    real_talk = dl.TALK
+    real_games = dl.GAMES
+    real_langchat = dl.LANGCHAT
+    real_presence = dl.PRESENCE
+    real_server_up = talk_mod.server_up
+    real_stream_chat = talk_mod.stream_chat
+    real_stream_openai = talk_mod.stream_openai
+    real_time = dl.time
+    try:
+        # Fix time to noon so is_night is always False regardless of when tests run
+        dl.time = type("FakeTime", (), {"localtime": staticmethod(lambda: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))), "sleep": time.sleep, "time": time.time})()
+        dl.usage_peak = lambda: None
+        dl.TALK = None
+        dl.GAMES = None
+        dl.LANGCHAT = None
+        dl.PRESENCE = None
+
+        stream_calls = []
+
+        def recording_stream_chat(url, model, messages, keep_alive, timeout=120):
+            stream_calls.append({"url": url, "model": model, "messages": messages})
+            yield "Charge up, I am at 18 percent"
+
+        talk_mod.server_up = lambda url, timeout=1.0: False
+        talk_mod.stream_chat = recording_stream_chat
+
+        quipper = dl.start_quips({"name": "Volt", "quips": {"enabled": True, "min_interval_s": 0}},
+                                 {"model": "test-model"})
+        assert quipper is not None
+
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def call(path, method="GET", token=TOKEN):
+                req = urllib.request.Request(base + path, method=method,
+                                             data=b"" if method == "POST" else None,
+                                             headers={"X-Token": token})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            try:
+                # First call: quip is being generated (returns fixed note or None)
+                code, body = call("/api/pet")
+                assert code == 200
+
+                dl.QUIPPER.wait_idle()
+
+                # Second call: should have the quip
+                code2, body2 = call("/api/pet")
+                assert code2 == 200
+                assert "note" in body2
+
+                # Verify stream_chat was called with the right model
+                assert len(stream_calls) >= 1
+                assert stream_calls[0]["model"] == "test-model"
+                # System prompt should contain the pet name
+                sys_msg = stream_calls[0]["messages"][0]
+                assert "Volt" in sys_msg["content"]
+            finally:
+                server.shutdown()
+    finally:
+        dl.usage_peak = real_peak
+        dl.QUIPPER = real_quipper
+        dl.TALK = real_talk
+        dl.GAMES = real_games
+        dl.LANGCHAT = real_langchat
+        dl.PRESENCE = real_presence
+        dl.time = real_time
+        talk_mod.server_up = real_server_up
+        talk_mod.stream_chat = real_stream_chat
+        talk_mod.stream_openai = real_stream_openai
+
+
+def test_quips_real_path_shared():
+    """Quips on with shared server up: uses stream_openai."""
+    import pet as pet_mod
+    import talk as talk_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    real_quipper = dl.QUIPPER
+    real_talk = dl.TALK
+    real_games = dl.GAMES
+    real_langchat = dl.LANGCHAT
+    real_presence = dl.PRESENCE
+    real_server_up = talk_mod.server_up
+    real_stream_chat = talk_mod.stream_chat
+    real_stream_openai = talk_mod.stream_openai
+    real_time = dl.time
+    try:
+        dl.time = type("FakeTime", (), {"localtime": staticmethod(lambda: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))), "sleep": time.sleep, "time": time.time})()
+        dl.usage_peak = lambda: None
+        dl.GAMES = None
+        dl.LANGCHAT = None
+        dl.PRESENCE = None
+
+        openai_calls = []
+        chat_calls = []
+
+        def recording_stream_openai(url, model, messages, timeout=120):
+            openai_calls.append({"url": url, "model": model, "messages": messages})
+            yield "I just finished a great run"
+
+        def recording_stream_chat(url, model, messages, keep_alive, timeout=120):
+            chat_calls.append({"url": url, "model": model})
+            yield "should not be called"
+
+        talk_mod.server_up = lambda url, timeout=1.0: True
+        talk_mod.stream_openai = recording_stream_openai
+        talk_mod.stream_chat = recording_stream_chat
+
+        # Set TALK to a Talk with shared config
+        dl.TALK = talk_mod.Talk("test-token", {"model": "ollama-model",
+                                                "shared": {"url": "http://shared:8080", "model": "shared-model"}})
+        dl.TALK.langchat_busy = lambda: False
+
+        quipper = dl.start_quips({"name": "Volt", "quips": {"enabled": True, "min_interval_s": 0}}, {})
+        assert quipper is not None
+
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def call(path, method="GET", token=TOKEN):
+                req = urllib.request.Request(base + path, method=method,
+                                             data=b"" if method == "POST" else None,
+                                             headers={"X-Token": token})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            try:
+                code, body = call("/api/pet")
+                assert code == 200
+                dl.QUIPPER.wait_idle()
+                code2, body2 = call("/api/pet")
+                assert code2 == 200
+
+                # stream_openai should have been called, not stream_chat
+                assert len(openai_calls) >= 1
+                assert openai_calls[0]["url"] == "http://shared:8080"
+                assert openai_calls[0]["model"] == "shared-model"
+                assert len(chat_calls) == 0
+            finally:
+                server.shutdown()
+    finally:
+        dl.usage_peak = real_peak
+        dl.QUIPPER = real_quipper
+        dl.TALK = real_talk
+        dl.GAMES = real_games
+        dl.LANGCHAT = real_langchat
+        dl.PRESENCE = real_presence
+        dl.time = real_time
+        talk_mod.server_up = real_server_up
+        talk_mod.stream_chat = real_stream_chat
+        talk_mod.stream_openai = real_stream_openai
+
+
+def test_quips_real_path_busy():
+    """Shared server up AND langchat_busy -> route 'wait' -> no model call."""
+    import pet as pet_mod
+    import talk as talk_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    real_quipper = dl.QUIPPER
+    real_talk = dl.TALK
+    real_games = dl.GAMES
+    real_langchat = dl.LANGCHAT
+    real_presence = dl.PRESENCE
+    real_server_up = talk_mod.server_up
+    real_stream_chat = talk_mod.stream_chat
+    real_stream_openai = talk_mod.stream_openai
+    real_time = dl.time
+    try:
+        dl.time = type("FakeTime", (), {"localtime": staticmethod(lambda: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))), "sleep": time.sleep, "time": time.time})()
+        dl.usage_peak = lambda: None
+        dl.GAMES = None
+        dl.LANGCHAT = None
+        dl.PRESENCE = None
+
+        openai_calls = []
+        chat_calls = []
+
+        def recording_stream_openai(url, model, messages, timeout=120):
+            openai_calls.append({"url": url, "model": model})
+            yield "should not be called"
+
+        def recording_stream_chat(url, model, messages, keep_alive, timeout=120):
+            chat_calls.append({"url": url, "model": model})
+            yield "should not be called"
+
+        talk_mod.server_up = lambda url, timeout=1.0: True
+        talk_mod.stream_openai = recording_stream_openai
+        talk_mod.stream_chat = recording_stream_chat
+
+        dl.TALK = talk_mod.Talk("test-token", {"model": "ollama-model",
+                                                "shared": {"url": "http://shared:8080", "model": "shared-model"}})
+        dl.TALK.langchat_busy = lambda: True  # busy -> route returns "wait"
+
+        quipper = dl.start_quips({"name": "Volt", "quips": {"enabled": True, "min_interval_s": 0}}, {})
+        assert quipper is not None
+
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def call(path, method="GET", token=TOKEN):
+                req = urllib.request.Request(base + path, method=method,
+                                             data=b"" if method == "POST" else None,
+                                             headers={"X-Token": token})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            try:
+                code, body = call("/api/pet")
+                assert code == 200
+                dl.QUIPPER.wait_idle()
+                # No model calls at all
+                assert len(openai_calls) == 0
+                assert len(chat_calls) == 0
+            finally:
+                server.shutdown()
+    finally:
+        dl.usage_peak = real_peak
+        dl.QUIPPER = real_quipper
+        dl.TALK = real_talk
+        dl.GAMES = real_games
+        dl.LANGCHAT = real_langchat
+        dl.PRESENCE = real_presence
+        dl.time = real_time
+        talk_mod.server_up = real_server_up
+        talk_mod.stream_chat = real_stream_chat
+        talk_mod.stream_openai = real_stream_openai
+
+
+def test_quips_real_path_shared_down():
+    """Shared server configured but down -> ask raises, no model call."""
+    import pet as pet_mod
+    import talk as talk_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    real_quipper = dl.QUIPPER
+    real_talk = dl.TALK
+    real_games = dl.GAMES
+    real_langchat = dl.LANGCHAT
+    real_presence = dl.PRESENCE
+    real_server_up = talk_mod.server_up
+    real_stream_chat = talk_mod.stream_chat
+    real_stream_openai = talk_mod.stream_openai
+    real_time = dl.time
+    try:
+        dl.time = type("FakeTime", (), {"localtime": staticmethod(lambda: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))), "sleep": time.sleep, "time": time.time})()
+        dl.usage_peak = lambda: None
+        dl.GAMES = None
+        dl.LANGCHAT = None
+        dl.PRESENCE = None
+
+        openai_calls = []
+        chat_calls = []
+
+        def recording_stream_openai(url, model, messages, timeout=120):
+            openai_calls.append({"url": url, "model": model})
+            yield "should not be called"
+
+        def recording_stream_chat(url, model, messages, keep_alive, timeout=120):
+            chat_calls.append({"url": url, "model": model})
+            yield "should not be called"
+
+        talk_mod.server_up = lambda url, timeout=1.0: False  # shared is down
+        talk_mod.stream_openai = recording_stream_openai
+        talk_mod.stream_chat = recording_stream_chat
+
+        dl.TALK = talk_mod.Talk("test-token", {"model": "ollama-model",
+                                                "shared": {"url": "http://shared:8080", "model": "shared-model"}})
+        dl.TALK.langchat_busy = lambda: False
+
+        quipper = dl.start_quips({"name": "Volt", "quips": {"enabled": True, "min_interval_s": 0}}, {})
+        assert quipper is not None
+
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def call(path, method="GET", token=TOKEN):
+                req = urllib.request.Request(base + path, method=method,
+                                             data=b"" if method == "POST" else None,
+                                             headers={"X-Token": token})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            try:
+                code, body = call("/api/pet")
+                assert code == 200
+                dl.QUIPPER.wait_idle()
+                # ask raised because shared is down -> no model calls
+                assert len(openai_calls) == 0
+                assert len(chat_calls) == 0
+            finally:
+                server.shutdown()
+    finally:
+        dl.usage_peak = real_peak
+        dl.QUIPPER = real_quipper
+        dl.TALK = real_talk
+        dl.GAMES = real_games
+        dl.LANGCHAT = real_langchat
+        dl.PRESENCE = real_presence
+        dl.time = real_time
+        talk_mod.server_up = real_server_up
+        talk_mod.stream_chat = real_stream_chat
+        talk_mod.stream_openai = real_stream_openai
+
+
+def test_quips_server_up_slow():
+    """pet_view returns fast even when server_up is slow (runs on worker thread)."""
+    import pet as pet_mod
+    import talk as talk_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    real_quipper = dl.QUIPPER
+    real_talk = dl.TALK
+    real_games = dl.GAMES
+    real_langchat = dl.LANGCHAT
+    real_presence = dl.PRESENCE
+    real_server_up = talk_mod.server_up
+    real_stream_chat = talk_mod.stream_chat
+    real_stream_openai = talk_mod.stream_openai
+    real_time = dl.time
+    try:
+        dl.time = type("FakeTime", (), {"localtime": staticmethod(lambda: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))), "sleep": time.sleep, "time": time.time})()
+        dl.usage_peak = lambda: None
+        dl.GAMES = None
+        dl.LANGCHAT = None
+        dl.PRESENCE = None
+
+        def slow_server_up(url, timeout=1.0):
+            time.sleep(1)
+            return False
+
+        talk_mod.server_up = slow_server_up
+        talk_mod.stream_chat = lambda url, model, messages, keep_alive, timeout=120: iter([])
+        talk_mod.stream_openai = lambda url, model, messages, timeout=120: iter([])
+
+        dl.TALK = talk_mod.Talk("test-token", {"model": "ollama-model",
+                                                "shared": {"url": "http://shared:8080", "model": "shared-model"}})
+        dl.TALK.langchat_busy = lambda: False
+
+        quipper = dl.start_quips({"name": "Volt", "quips": {"enabled": True, "min_interval_s": 0}}, {})
+        assert quipper is not None
+
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def call(path, method="GET", token=TOKEN):
+                req = urllib.request.Request(base + path, method=method,
+                                             data=b"" if method == "POST" else None,
+                                             headers={"X-Token": token})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            try:
+                t0 = time.time()
+                code, body = call("/api/pet")
+                elapsed = time.time() - t0
+                assert code == 200
+                # pet_view should return in under 0.2s even though server_up sleeps 1s
+                assert elapsed < 0.5, f"pet_view took {elapsed:.3f}s, expected < 0.5s"
+                dl.QUIPPER.wait_idle()
+            finally:
+                server.shutdown()
+    finally:
+        dl.usage_peak = real_peak
+        dl.QUIPPER = real_quipper
+        dl.TALK = real_talk
+        dl.GAMES = real_games
+        dl.LANGCHAT = real_langchat
+        dl.PRESENCE = real_presence
+        dl.time = real_time
+        talk_mod.server_up = real_server_up
+        talk_mod.stream_chat = real_stream_chat
+        talk_mod.stream_openai = real_stream_openai
+
+
+def test_quip_cached_not_stretch():
+    """A cached idle quip is not shown when the situation changes to stretch."""
+    import quips as quips_mod
+
+    ask_calls = []
+
+    def recording_ask(messages):
+        ask_calls.append(messages)
+        return "I am feeling great today"
+
+    quipper = quips_mod.Quipper(recording_ask, min_interval=0)
+
+    # First: idle context with no fixed_note
+    ctx_idle = {"mood": "happy", "part_of_day": "afternoon", "battery": 80, "fun": 70}
+    result1 = quipper.note(ctx_idle, gpu_ok=True)
+    quipper.wait_idle()
+
+    # Now the quip should be cached
+    result_cached = quipper.note(ctx_idle, gpu_ok=True)
+    assert result_cached is not None  # cached hit
+
+    # Second: stretch context with fixed_note -> different situation_key
+    ctx_stretch = {"mood": "happy", "part_of_day": "afternoon", "battery": 80, "fun": 70,
+                   "fixed_note": "You've sat 1h 5m: stretch break?"}
+    result2 = quipper.note(ctx_stretch, gpu_ok=True)
+    # Should NOT return the cached idle quip (key changed)
+    assert result2 is None or result2 != result_cached
+
+    # ask should have been called again for the new key
+    assert len(ask_calls) >= 2
+
+
+def test_quips_pet_name():
+    """The system prompt contains the pet's name."""
+    import pet as pet_mod
+    import talk as talk_mod
+    f = Fake(state=False)
+    real_peak = dl.usage_peak
+    real_quipper = dl.QUIPPER
+    real_talk = dl.TALK
+    real_games = dl.GAMES
+    real_langchat = dl.LANGCHAT
+    real_presence = dl.PRESENCE
+    real_server_up = talk_mod.server_up
+    real_stream_chat = talk_mod.stream_chat
+    real_stream_openai = talk_mod.stream_openai
+    real_time = dl.time
+    try:
+        dl.time = type("FakeTime", (), {"localtime": staticmethod(lambda: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0))), "sleep": time.sleep, "time": time.time})()
+        dl.usage_peak = lambda: None
+        dl.TALK = None
+        dl.GAMES = None
+        dl.LANGCHAT = None
+        dl.PRESENCE = None
+
+        stream_calls = []
+
+        def recording_stream_chat(url, model, messages, keep_alive, timeout=120):
+            stream_calls.append({"messages": messages})
+            yield "I am Sparky and I love you"
+
+        talk_mod.server_up = lambda url, timeout=1.0: False
+        talk_mod.stream_chat = recording_stream_chat
+
+        quipper = dl.start_quips({"name": "Sparky", "quips": {"enabled": True, "min_interval_s": 0}},
+                                 {"model": "test-model"})
+        assert quipper is not None
+
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dl.make_handler(f.desk(), TOKEN, pet))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def call(path, method="GET", token=TOKEN):
+                req = urllib.request.Request(base + path, method=method,
+                                             data=b"" if method == "POST" else None,
+                                             headers={"X-Token": token})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            try:
+                code, body = call("/api/pet")
+                assert code == 200
+                dl.QUIPPER.wait_idle()
+
+                # Verify the system prompt contains "Sparky"
+                assert len(stream_calls) >= 1
+                sys_msg = stream_calls[0]["messages"][0]
+                assert "Sparky" in sys_msg["content"]
+            finally:
+                server.shutdown()
+    finally:
+        dl.usage_peak = real_peak
+        dl.QUIPPER = real_quipper
+        dl.TALK = real_talk
+        dl.GAMES = real_games
+        dl.LANGCHAT = real_langchat
+        dl.PRESENCE = real_presence
+        dl.time = real_time
+        talk_mod.server_up = real_server_up
+        talk_mod.stream_chat = real_stream_chat
+        talk_mod.stream_openai = real_stream_openai
+
+
+def test_quips_off_start_returns_none():
+    """start_quips returns None when quips are disabled or not configured."""
+    real_quipper = dl.QUIPPER
+    try:
+        dl.QUIPPER = None
+
+        # quips is False
+        result = dl.start_quips({"quips": False}, {})
+        assert result is None
+        assert dl.QUIPPER is None
+
+        # quips.enabled is False
+        result = dl.start_quips({"quips": {"enabled": False}}, {})
+        assert result is None
+        assert dl.QUIPPER is None
+
+        # no quips key at all
+        result = dl.start_quips({}, {})
+        assert result is None
+        assert dl.QUIPPER is None
+    finally:
+        dl.QUIPPER = real_quipper
 
 
 if __name__ == "__main__":

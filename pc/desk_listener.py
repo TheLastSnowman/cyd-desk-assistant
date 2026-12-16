@@ -528,7 +528,6 @@ class Busy:
 BUSY = Busy()
 GAMES = None      # GameWatcher (games.py); set by main()
 QUIPPER = None    # quips.Quipper; set by main() only when pet.quips.enabled
-QUIP_ROUTE = lambda: False   # talk.route() for the quip GPU check; replaced by main()
 QUIP_ASK_TIMEOUT = 60        # seconds a quip model call may take
 
 
@@ -543,32 +542,49 @@ def usage_peak():
     return max(pcts) if pcts else None
 
 
-def _quip_talk():
-    """Return the talk config for quips: TALK if voice is on, else a dummy."""
-    return TALK if TALK is not None else talk.Talk("quip-only", {})
-
-
 def make_quip_ask(talk_obj):
     """ask(messages) -> str for Quipper: one blocking model call through talk.py's
-    backend choice. Raises on failure; Quipper logs and backs off."""
+    backend choice. Runs on the Quipper worker thread, so server_up()/route() checks
+    here never delay a request. Raises on failure; Quipper logs and backs off."""
     def ask(messages):
         up = talk.server_up(talk_obj.shared_url) if talk_obj.shared_url else False
-        where = talk.route(talk_obj.shared_url, up, False)
+        if talk_obj.shared_url and not up:
+            raise RuntimeError("shared server configured but not up")
+        where = talk.route(talk_obj.shared_url, up, talk_obj.langchat_busy())
         if where == "wait":
             raise RuntimeError("GPU busy; quip skipped")
-        pieces = []
         if where == "shared":
             for piece in talk.stream_openai(talk_obj.shared_url, talk_obj.shared_model, messages,
                                             timeout=QUIP_ASK_TIMEOUT):
                 if isinstance(piece, str):
-                    pieces.append(piece)
+                    yield piece
         else:
+            # No shared server configured, or it is not up: Ollama. Never load a
+            # second model unasked.
             for piece in talk.stream_chat(talk_obj.ollama, talk_obj.model, messages,
                                           talk_obj.keep_alive, timeout=QUIP_ASK_TIMEOUT):
                 if isinstance(piece, str):
-                    pieces.append(piece)
-        return "".join(pieces)
-    return ask
+                    yield piece
+    def call(messages):
+        return "".join(ask(messages))
+    return call
+
+
+def start_quips(pet_cfg, voice_cfg):
+    """Build the Quipper when pet.quips is enabled; None otherwise. Call after the
+    voice setup in main() so TALK exists and the quip model is the configured one."""
+    global QUIPPER
+    quips_cfg = pet_cfg.get("quips", {}) if isinstance(pet_cfg, dict) else {}
+    if quips_cfg is False or not quips_cfg.get("enabled"):
+        return None
+    talk_obj = TALK
+    if talk_obj is None:
+        talk_obj = talk.Talk("quip-only", voice_cfg if isinstance(voice_cfg, dict) else {})
+        talk_obj.langchat_busy = lambda: LANGCHAT is not None and LANGCHAT.poll() is not None
+    QUIPPER = quips.Quipper(make_quip_ask(talk_obj),
+                            min_interval=quips_cfg.get("min_interval_s", 600),
+                            name=pet_cfg.get("name", "Volt"))
+    return QUIPPER
 
 
 def pet_view(desk, pet, action=None, score=None, wear=None, minigame=None):
@@ -593,7 +609,7 @@ def pet_view(desk, pet, action=None, score=None, wear=None, minigame=None):
                 hour = time.localtime().tm_hour
                 ctx = quips.context(out, hour=hour, game=game, last_game=GAMES.finished() if GAMES else None,
                                     presence=seen, usage_pct=peak)
-                quip = QUIPPER.note(ctx, gpu_ok=(game is None and not is_night(hour) and not QUIP_ROUTE()))
+                quip = QUIPPER.note(ctx, gpu_ok=(game is None and not is_night(hour, pet.night)))
                 if quip:
                     out["note"] = quip
             except Exception:
@@ -1182,17 +1198,6 @@ def main(argv):
             global GAMES
             GAMES = GameWatcher(processes=games.get("processes", {}),
                                 steam=games.get("steam", True), ignore=games.get("ignore_steam_apps", []))
-        quips_cfg = pet_cfg.get("quips", {})
-        if quips_cfg is not False and quips_cfg.get("enabled"):
-            global QUIPPER, QUIP_ROUTE
-            QUIPPER = quips.Quipper(make_quip_ask(_quip_talk()),
-                                    min_interval=quips_cfg.get("min_interval_s", 600))
-            def _quip_route():
-                if TALK is None:
-                    return "ollama"
-                up = talk.server_up(TALK.shared_url) if TALK.shared_url else False
-                return talk.route(TALK.shared_url, up, bool(LANGCHAT and LANGCHAT.poll()))
-            QUIP_ROUTE = _quip_route
     global STATS, RADAR, VOICE
     STATS = SysMonitor()
     if cfg["radar"] is not False:
@@ -1220,6 +1225,7 @@ def main(argv):
             global PRESENCE
             PRESENCE = presence.Presence(cfg["presence"])
             VOICE.on_faces = PRESENCE.check
+    start_quips(pet_cfg, cfg["voice"])
     threading.Thread(target=serve_discovery, args=(cfg["token"], cfg["port"]), daemon=True).start()
     if cfg.get("account_usage", True):
         global ACCOUNT
