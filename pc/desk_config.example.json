@@ -11,6 +11,10 @@
       "processes": {
         "MyGame.exe": "My Game"
       }
+    },
+    "quips": {
+      "enabled": false,
+      "min_interval_s": 600
     }
   },
   "buttons": [
