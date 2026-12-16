@@ -96,6 +96,72 @@ def test_watcher_caches_between_polls_and_prefers_steam():
     assert off.poll() is None and calls["steam"] == 2
 
 
+def test_watcher_remembers_a_finished_game():
+    t = {"now": 1000.0}
+    state = {"steam": "WARDOGS"}
+
+    def steam(ignore):
+        return state["steam"]
+
+    w = games.GameWatcher(clock=lambda: t["now"], steam_check=steam)
+    assert w.poll() == "WARDOGS"
+    t["now"] += 3600
+    state["steam"] = None
+    assert w.poll() is None
+    assert w.finished() == {"name": "WARDOGS", "minutes": 60, "ended_at": t["now"]}
+
+
+def test_last_game_expires_after_15_minutes():
+    t = {"now": 1000.0}
+    state = {"steam": "WARDOGS"}
+
+    def steam(ignore):
+        return state["steam"]
+
+    w = games.GameWatcher(clock=lambda: t["now"], steam_check=steam)
+    assert w.poll() == "WARDOGS"
+    t["now"] += 3600
+    state["steam"] = None
+    assert w.poll() is None
+    # still set at +899 seconds after it ended
+    t["now"] += 899
+    assert w.finished() is not None
+    # expires after 901 seconds total (advance 2 more)
+    t["now"] += 2
+    assert w.finished() is None
+
+
+def test_short_game_is_ignored():
+    t = {"now": 1000.0}
+    state = {"steam": "WARDOGS"}
+
+    def steam(ignore):
+        return state["steam"]
+
+    # 599 seconds: too short
+    w = games.GameWatcher(clock=lambda: t["now"], steam_check=steam)
+    assert w.poll() == "WARDOGS"
+    t["now"] += 599
+    state["steam"] = None
+    assert w.poll() is None
+    assert w.finished() is None
+
+    # exactly 600 seconds: counts as 10 minutes
+    t2 = {"now": 2000.0}
+    state2 = {"steam": "WARDOGS"}
+
+    def steam2(ignore):
+        return state2["steam"]
+
+    w2 = games.GameWatcher(clock=lambda: t2["now"], steam_check=steam2)
+    assert w2.poll() == "WARDOGS"
+    t2["now"] += 600
+    state2["steam"] = None
+    assert w2.poll() is None
+    fg = w2.finished()
+    assert fg is not None and fg["minutes"] == 10
+
+
 def test_gaming_tops_the_mood_even_at_night():
     s = P.new_state(0)
     s["battery"] = 5

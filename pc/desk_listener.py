@@ -591,7 +591,7 @@ def pet_view(desk, pet, action=None, score=None, wear=None, minigame=None):
         if QUIPPER is not None and out.get("mood") not in ("gaming", "sleepy"):
             try:
                 hour = time.localtime().tm_hour
-                ctx = quips.context(out, hour=hour, game=game, last_game=None,
+                ctx = quips.context(out, hour=hour, game=game, last_game=GAMES.finished() if GAMES else None,
                                     presence=seen, usage_pct=peak)
                 quip = QUIPPER.note(ctx, gpu_ok=(game is None and not is_night(hour) and not QUIP_ROUTE()))
                 if quip:

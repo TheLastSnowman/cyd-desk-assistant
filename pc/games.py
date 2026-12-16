@@ -23,6 +23,8 @@ except ImportError:          # not Windows: Steam detection just finds nothing
     winreg = None
 
 POLL_SECONDS = 15
+LAST_GAME_WINDOW = 900   # seconds: keep a finished game 15 minutes
+MIN_GAME_SECONDS = 600   # a game under 10 minutes does not count
 CREATE_NO_WINDOW = 0x08000000
 STEAM_APPS = r"Software\Valve\Steam\Apps"
 
@@ -96,6 +98,8 @@ class GameWatcher:
         self.clock, self.procs, self.steam_check = clock, procs, steam_check
         self.checked = None
         self.game = None
+        self.started = None
+        self.last_game = None
 
     def poll(self):
         """The running game's name, or None."""
@@ -106,5 +110,22 @@ class GameWatcher:
         game = self.steam_check(self.ignore) if self.steam else None
         if game is None and self.processes:
             game = match_process(self.procs(), self.processes)
+        if game is not None and self.game is None:
+            self.started = now
+        elif game is None and self.game is not None:
+            duration = now - (self.started or now)
+            if duration >= MIN_GAME_SECONDS:
+                self.last_game = {"name": self.game, "minutes": int(round(duration / 60)),
+                                  "ended_at": now}
+            self.started = None
+        if self.last_game is not None and now - self.last_game["ended_at"] > LAST_GAME_WINDOW:
+            self.last_game = None
         self.game = game
         return game
+
+    def finished(self):
+        """The last finished game {"name","minutes","ended_at"} within the last 15 minutes, or None. A game under 10 minutes never counts."""
+        now = self.clock()
+        if self.last_game is not None and now - self.last_game["ended_at"] > LAST_GAME_WINDOW:
+            self.last_game = None
+        return self.last_game
