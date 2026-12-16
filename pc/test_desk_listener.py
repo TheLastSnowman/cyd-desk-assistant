@@ -1649,6 +1649,30 @@ def test_quips_off_start_returns_none():
         dl.QUIPPER = real_quipper
 
 
+def test_quips_keep_usage_warning():
+    """A usage warning keeps its fixed note, so the percentage is never hidden."""
+    import pet as pet_mod
+    import quips as quips_mod
+    names = ("usage_peak", "QUIPPER", "GAMES", "LANGCHAT", "PRESENCE")
+    real = {n: getattr(dl, n) for n in names}
+    asked = []
+    try:
+        dl.GAMES = dl.LANGCHAT = dl.PRESENCE = None
+        dl.usage_peak = lambda: 85
+        dl.QUIPPER = quips_mod.Quipper(lambda m: asked.append(m) or "I buzz a bit", min_interval=0)
+        with tempfile.TemporaryDirectory() as d:
+            pet = pet_mod.Pet(Path(d) / "pet.json", night=(0, 0), clock=lambda: 1_800_000_000.0,
+                              localtime=lambda t: time.struct_time((2026, 1, 1, 12, 0, 0, 0, 1, 0)))
+            for _ in range(2):
+                out = dl.pet_view(Fake(state=False).desk(), pet)
+                dl.QUIPPER.wait_idle()
+                assert (out["mood"], out["note"]) == ("nervous", "Claude usage at 85%"), out
+        assert asked == []
+    finally:
+        for n, v in real.items():
+            setattr(dl, n, v)
+
+
 if __name__ == "__main__":
     tests = [(n, fn) for n, fn in sorted(globals().items()) if n.startswith("test_")]
     for name, fn in tests:

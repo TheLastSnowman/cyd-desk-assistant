@@ -604,7 +604,8 @@ def pet_view(desk, pet, action=None, score=None, wear=None, minigame=None):
         if action:
             return pet.act(action, peak, score, work, game, presence=seen, minigame=minigame)
         out = pet.view(peak, work=work, game=game, presence=seen)
-        if QUIPPER is not None and out.get("mood") not in ("gaming", "sleepy"):
+        # "nervous" is the usage warning: a quip would hide its percentage.
+        if QUIPPER is not None and out.get("mood") not in ("gaming", "sleepy", "nervous"):
             try:
                 hour = time.localtime().tm_hour
                 ctx = quips.context(out, hour=hour, game=game, last_game=GAMES.finished() if GAMES else None,
