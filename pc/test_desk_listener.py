@@ -911,7 +911,7 @@ def test_quips_does_not_delay_pet():
                 code, body = call("/api/pet")
                 elapsed = time.time() - t0
                 assert code == 200
-                assert elapsed < 0.5, f"Endpoint took {elapsed:.2f}s, expected < 0.5s"
+                assert elapsed < 0.2, f"Endpoint took {elapsed:.2f}s, expected < 0.2s"
             finally:
                 server.shutdown()
                 dl.QUIPPER.wait_idle()
@@ -1499,7 +1499,7 @@ def test_quips_server_up_slow():
                 elapsed = time.time() - t0
                 assert code == 200
                 # pet_view should return in under 0.2s even though server_up sleeps 1s
-                assert elapsed < 0.5, f"pet_view took {elapsed:.3f}s, expected < 0.5s"
+                assert elapsed < 0.2, f"pet_view took {elapsed:.3f}s, expected < 0.2s"
                 dl.QUIPPER.wait_idle()
             finally:
                 server.shutdown()

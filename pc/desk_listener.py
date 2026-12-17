@@ -559,8 +559,8 @@ def make_quip_ask(talk_obj):
                 if isinstance(piece, str):
                     yield piece
         else:
-            # No shared server configured, or it is not up: Ollama. Never load a
-            # second model unasked.
+            # No shared server configured: Ollama. (One that is down raised above, so a quip
+            # never loads a second model unasked.)
             for piece in talk.stream_chat(talk_obj.ollama, talk_obj.model, messages,
                                           talk_obj.keep_alive, timeout=QUIP_ASK_TIMEOUT):
                 if isinstance(piece, str):
